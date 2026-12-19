@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from threading import RLock
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -65,6 +67,10 @@ class _FakeTableQuery:
 
     def neq(self, col: str, val: Any) -> "_FakeTableQuery":
         self._filters.append(("neq", col, val))
+        return self
+
+    def is_(self, col: str, val: Any) -> "_FakeTableQuery":
+        self._filters.append(("is", col, val))
         return self
 
     def gt(self, col: str, val: Any) -> "_FakeTableQuery":
@@ -143,6 +149,11 @@ class _FakeTableQuery:
                 return False
             if op == "neq" and row.get(col) == val:
                 return False
+            if op == "is":
+                if val == "null" and row.get(col) is not None:
+                    return False
+                if val == "not.null" and row.get(col) is None:
+                    return False
             if op == "gt":
                 row_val = row.get(col)
                 if row_val is None:
@@ -190,12 +201,230 @@ class _FakeTableQuery:
         return _FakeExecResult(data=matched, count=total_count)
 
 
+class _FakeRpcCall:
+    def __init__(self, client: "FakeSupabaseClient", fn_name: str, params: dict[str, Any]) -> None:
+        self._client = client
+        self._fn_name = fn_name
+        self._params = params
+
+    def execute(self) -> Any:
+        return self._client._exec_rpc(self._fn_name, self._params)
+
+
 class FakeSupabaseClient:
     def __init__(self) -> None:
         self.tables: dict[str, list[dict[str, Any]]] = {}
+        self._lock = RLock()
+        self.rpc_errors: dict[str, Exception] = {}
 
     def table(self, name: str) -> _FakeTableQuery:
         return _FakeTableQuery(name, self.tables)
+
+    def rpc(self, fn_name: str, params: dict[str, Any]) -> _FakeRpcCall:
+        return _FakeRpcCall(self, fn_name, params)
+
+    def _exec_rpc(self, fn_name: str, params: dict[str, Any]) -> Any:
+        with self._lock:
+            if fn_name in self.rpc_errors:
+                raise self.rpc_errors[fn_name]
+            snapshot = copy.deepcopy(self.tables)
+            try:
+                if fn_name == "complete_feedback_retention_job_atomic":
+                    result = self._rpc_complete_retention_job(params)
+                elif fn_name == "create_incident_idempotent":
+                    result = self._rpc_create_incident_idempotent(params)
+                else:
+                    raise RuntimeError(f"PGRST202: Could not find the function public.{fn_name}")
+            except Exception:
+                self.tables.clear()
+                self.tables.update(snapshot)
+                raise
+            return _FakeExecResult(data=result)  # type: ignore[arg-type]
+
+    def _rpc_complete_retention_job(self, params: dict[str, Any]) -> dict[str, Any]:
+        claim_token = params.get("p_claim_token")
+        if not claim_token or not str(claim_token).strip():
+            raise RuntimeError("STALE_WORKER_CLAIM: claim_token is required (40001)")
+        # Mirror PostgreSQL server clock now(); ignore client-supplied p_now.
+        eff_now = datetime.now(timezone.utc)
+        jobs = self.tables.setdefault("feedback_retention_jobs", [])
+        job = next(
+            (
+                row
+                for row in jobs
+                if row.get("id") == params["p_job_id"]
+                and row.get("organization_id") == params["p_organization_id"]
+                and row.get("feedback_id") == params["p_feedback_id"]
+            ),
+            None,
+        )
+        if job is None:
+            raise RuntimeError("RETENTION_JOB_NOT_FOUND")
+        lease_exp = job.get("lease_expires_at")
+        if (
+            job.get("incident_id") != params["p_incident_id"]
+            or job.get("status") != "claimed"
+            or job.get("claim_token") != claim_token
+            or lease_exp is None
+            or not (_FakeTableQuery._coerce_comparable(lease_exp) > eff_now)
+        ):
+            raise RuntimeError("STALE_WORKER_CLAIM: lease expired or reclaimed (40001)")
+
+        mem_rows = self.tables.setdefault("memory_references", [])
+        existing_mem = next(
+            (
+                row
+                for row in reversed(mem_rows)
+                if row.get("organization_id") == params["p_organization_id"]
+                and row.get("incident_id") == params["p_incident_id"]
+                and row.get("feedback_id") == params["p_feedback_id"]
+                and row.get("operation") == "retain"
+            ),
+            None,
+        )
+        existing_ref_id = params.get("p_existing_memory_reference_id")
+        if existing_mem is None:
+            if existing_ref_id is not None:
+                raise RuntimeError(
+                    f"MISSING_MEMORY_REFERENCE: existing memory reference {existing_ref_id} not found"
+                )
+            existing_mem = {
+                "id": str(uuid4()),
+                "organization_id": params["p_organization_id"],
+                "incident_id": params["p_incident_id"],
+                "feedback_id": params["p_feedback_id"],
+                "bank_id": params["p_bank_id"],
+                "operation": "retain",
+                "hindsight_document_id": params["p_hindsight_document_id"],
+                "verified": bool(params.get("p_verified", False)),
+                "summary": params.get("p_summary"),
+                "metadata": dict(params.get("p_metadata") or {}),
+                "created_at": eff_now.isoformat(),
+            }
+            mem_rows.append(existing_mem)
+        elif existing_ref_id is not None and existing_ref_id not in (
+            existing_mem.get("hindsight_document_id"),
+            existing_mem.get("id"),
+        ):
+            raise RuntimeError(
+                f"MISSING_MEMORY_REFERENCE: existing memory reference {existing_ref_id} mismatch"
+            )
+
+        mem_ref_id = (
+            existing_ref_id
+            or existing_mem.get("hindsight_document_id")
+            or params["p_hindsight_document_id"]
+            or existing_mem.get("id")
+        )
+
+        fb_rows = self.tables.setdefault("incident_feedback", [])
+        updated_fb_count = 0
+        for row in fb_rows:
+            if (
+                row.get("id") == params["p_feedback_id"]
+                and row.get("organization_id") == params["p_organization_id"]
+            ):
+                row["retained_in_memory"] = True
+                updated_fb_count += 1
+        if updated_fb_count != 1:
+            raise RuntimeError(f"FEEDBACK_UPDATE_ZERO_ROWS: got {updated_fb_count}")
+
+        job.update(
+            {
+                "status": "completed",
+                "claim_token": None,
+                "lease_expires_at": None,
+                "hindsight_document_id": params["p_hindsight_document_id"],
+                "memory_reference_id": mem_ref_id,
+                "last_error": None,
+                "updated_at": eff_now.isoformat(),
+            }
+        )
+        return {
+            "job": dict(job),
+            "memory_reference": dict(existing_mem) if existing_mem else None,
+            "memory_reference_id": mem_ref_id,
+            "feedback_retained": True,
+        }
+
+    def _rpc_create_incident_idempotent(self, params: dict[str, Any]) -> dict[str, Any]:
+        members = self.tables.setdefault("organization_members", [])
+        is_member = any(
+            row.get("user_id") == params["p_user_id"]
+            and row.get("organization_id") == params["p_organization_id"]
+            for row in members
+        )
+        if not is_member:
+            raise RuntimeError("FORBIDDEN: user is not a member (42501)")
+
+        # Mirror PostgreSQL server clock now(); ignore client-supplied p_now.
+        eff_now = datetime.now(timezone.utc)
+        now_iso = eff_now.isoformat()
+        now_dt = eff_now
+        fp = str(params.get("p_request_fingerprint") or "")
+        if len(fp) != 64 or any(ch not in "0123456789abcdef" for ch in fp):
+            raise RuntimeError("INVALID_FINGERPRINT: must be 64 lowercase hex chars (22023)")
+        ttl = max(int(params.get("p_ttl_seconds") or 86400), 60)
+        keys = self.tables.setdefault("incident_idempotency_keys", [])
+        incidents = self.tables.setdefault("incidents", [])
+        existing = next(
+            (
+                row
+                for row in keys
+                if row.get("organization_id") == params["p_organization_id"]
+                and row.get("idempotency_key") == params["p_idempotency_key"]
+            ),
+            None,
+        )
+        if existing is not None:
+            exp = _FakeTableQuery._coerce_comparable(existing["expires_at"])
+            if exp > eff_now:
+                if existing["request_fingerprint"] != params["p_request_fingerprint"]:
+                    raise RuntimeError("IDEMPOTENCY_CONFLICT: payload mismatch (23505)")
+                inc = next(
+                    (
+                        row
+                        for row in incidents
+                        if row.get("id") == existing["incident_id"]
+                        and row.get("organization_id") == params["p_organization_id"]
+                    ),
+                    None,
+                )
+                if inc is not None:
+                    return {"replayed": True, "incident": dict(inc)}
+            keys.remove(existing)
+
+        incident = {
+            "id": str(uuid4()),
+            "organization_id": params["p_organization_id"],
+            "created_by": params["p_user_id"],
+            "title": params["p_title"],
+            "service_name": params["p_service_name"],
+            "environment": params["p_environment"],
+            "description": params["p_description"],
+            "error_logs": params["p_error_logs"],
+            "reported_severity": params.get("p_reported_severity"),
+            "classified_severity": None,
+            "status": "open",
+            "metadata": dict(params.get("p_metadata") or {}),
+            "created_at": now_iso,
+            "updated_at": now_iso,
+        }
+        incidents.append(incident)
+        keys.append(
+            {
+                "id": str(uuid4()),
+                "organization_id": params["p_organization_id"],
+                "idempotency_key": params["p_idempotency_key"],
+                "request_fingerprint": params["p_request_fingerprint"],
+                "incident_id": incident["id"],
+                "created_by": params["p_user_id"],
+                "expires_at": (now_dt + timedelta(seconds=ttl)).isoformat(),
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            }
+        )
+        return {"replayed": False, "incident": dict(incident)}
 
 
 def test_supabase_auth_verifier_handles_valid_invalid_and_unavailable(

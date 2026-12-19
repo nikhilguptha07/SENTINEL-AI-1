@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { PAGE_TO_PATH, PATH_TO_PAGE } from "@/app/routes";
+import {
+  isNotFoundError,
+  isUnauthorizedError,
+  pruneAndMergeIncidentCache,
+  resolveDashboardOriginAndBanner,
+} from "@/hooks/sentinelCacheUtils";
 import { type AppPage, SentinelContext } from "@/hooks/useSentinelStore";
 import {
   type AuthUserProfile,
@@ -15,6 +21,7 @@ import {
   isSupabaseConfigured,
   isUuid,
   readStoredDemoSession,
+  resolveApiBaseUrl,
   resolveUserOrganizationFromSupabase,
   sessionToProfile,
   shouldTriggerProtectedFetch,
@@ -32,6 +39,7 @@ import type {
   HealthResponse,
   IncidentAnalysisResponse,
   IncidentDetailResponse,
+  IncidentMemoriesResponse,
   IncidentSummaryItem,
   MemoryReferenceItem,
   OperationalMetricsResponse,
@@ -90,6 +98,10 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
   const [memoriesByIncident, setMemoriesByIncident] = useState<
     Record<string, MemoryReferenceItem[]>
   >({});
+  const [memoryBankIdByIncident, setMemoryBankIdByIncident] = useState<Record<string, string>>({});
+  const [liveMemoryByIncident, setLiveMemoryByIncident] = useState<
+    Record<string, IncidentMemoriesResponse>
+  >({});
   const [metrics, setMetrics] = useState<OperationalMetricsResponse | null>(null);
   const [selectedIncidentId, setSelectedIncidentId] = useState<string>("");
   const [lastComparison, setLastComparison] = useState<DemoCompareResponse | null>(null);
@@ -111,9 +123,22 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
   const authOperationIdRef = useRef<number>(0);
   const lastDashboardKeyRef = useRef<string>("");
   const refreshInFlightRef = useRef<Promise<void> | null>(null);
+  const memoryRefreshInFlightRef = useRef<Map<string, Promise<IncidentMemoriesResponse | null>>>(
+    new Map(),
+  );
+  const mountedRef = useRef<boolean>(true);
+  const incidentsRef = useRef<IncidentSummaryItem[]>(incidents);
+  incidentsRef.current = incidents;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const service = useMemo(() => {
-    const apiBaseUrl = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
+    const apiBaseUrl = resolveApiBaseUrl();
     return new SentinelService(apiBaseUrl, () => tokenRef.current, adapterMode, mockAllowed);
   }, [adapterMode, mockAllowed]);
 
@@ -121,11 +146,14 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
     sessionEpochRef.current += 1;
     lastDashboardKeyRef.current = "";
     refreshInFlightRef.current = null;
+    memoryRefreshInFlightRef.current.clear();
     setBackendHealth(null);
     setStatusBanner(null);
     setIncidents([]);
     setIncidentDetails({});
     setMemoriesByIncident({});
+    setMemoryBankIdByIncident({});
+    setLiveMemoryByIncident({});
     setMetrics(null);
     setLastComparison(null);
     setSelectedIncidentId("");
@@ -280,7 +308,7 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
 
     const run = (async () => {
       try {
-        const [healthRes, listRes, metricsRes] = await Promise.all([
+        const [healthSettled, listSettled, metricsSettled] = await Promise.allSettled([
           service.getHealth(),
           service.listIncidents({ limit: 50 }),
           service.getMetrics(orgId),
@@ -292,65 +320,173 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
           return;
         }
 
-        const activeProfile = userRef.current;
-        const resolvedMetricsOrgId = metricsRes.data.organization_id?.trim();
-        if (
-          activeProfile &&
-          activeProfile.authSource === "supabase" &&
-          !activeProfile.organizationId &&
-          metricsRes.origin === "live_backend" &&
-          isUuid(resolvedMetricsOrgId)
-        ) {
-          const patchedProfile: AuthUserProfile = {
-            ...activeProfile,
-            organizationId: resolvedMetricsOrgId,
-          };
-          lastDashboardKeyRef.current = `${patchedProfile.id}:${patchedProfile.authSource}:${patchedProfile.organizationId}`;
-          userRef.current = patchedProfile;
-          setUser(patchedProfile);
+        const primaryErrors: unknown[] = [];
+        let expiredHandled = false;
+        const collectError = (reason: unknown) => {
+          if (reason instanceof SentinelApiError && reason.status === 401) {
+            if (!expiredHandled) {
+              expiredHandled = true;
+              handleSessionExpired(
+                "Your operator session expired or was revoked. Please sign in again.",
+              );
+            }
+            return;
+          }
+          primaryErrors.push(reason);
+        };
+
+        if (healthSettled.status === "fulfilled") {
+          setBackendHealth(healthSettled.value.data);
+        } else {
+          collectError(healthSettled.reason);
         }
 
-        setBackendHealth(healthRes.data);
-        setIncidents(listRes.data.items);
-        setMetrics(metricsRes.data);
-        setDataOrigin(listRes.origin);
-        setStatusBanner(listRes.fallbackWarning);
+        if (metricsSettled.status === "fulfilled") {
+          const metricsRes = metricsSettled.value;
+          setMetrics(metricsRes.data);
+          const activeProfile = userRef.current;
+          const resolvedMetricsOrgId = metricsRes.data.organization_id?.trim();
+          if (
+            activeProfile &&
+            activeProfile.authSource === "supabase" &&
+            !activeProfile.organizationId &&
+            metricsRes.origin === "live_backend" &&
+            isUuid(resolvedMetricsOrgId)
+          ) {
+            const patchedProfile: AuthUserProfile = {
+              ...activeProfile,
+              organizationId: resolvedMetricsOrgId,
+            };
+            lastDashboardKeyRef.current = `${patchedProfile.id}:${patchedProfile.authSource}:${patchedProfile.organizationId}`;
+            userRef.current = patchedProfile;
+            setUser(patchedProfile);
+          }
+        } else {
+          collectError(metricsSettled.reason);
+        }
 
-        const detailPairs = await Promise.all(
+        if (expiredHandled) {
+          return;
+        }
+
+        if (listSettled.status !== "fulfilled") {
+          collectError(listSettled.reason);
+          if (!expiredHandled && primaryErrors.length > 0) {
+            handleProtectedError(primaryErrors[0], "Failed to load dashboard data.", epoch);
+          }
+          return;
+        }
+
+        const listRes = listSettled.value;
+        setIncidents(listRes.data.items);
+
+        // Compute origin and banner consistently across all dashboard endpoints so live and mock
+        // states never display misleading mixed banners.
+        const { origin: effectiveOrigin, statusBanner: nextBanner } =
+          resolveDashboardOriginAndBanner(
+            { origin: listRes.origin, fallbackWarning: listRes.fallbackWarning },
+            [
+              healthSettled.status === "fulfilled"
+                ? {
+                    origin: healthSettled.value.origin,
+                    fallbackWarning: healthSettled.value.fallbackWarning,
+                  }
+                : { origin: null, fallbackWarning: null },
+              metricsSettled.status === "fulfilled"
+                ? {
+                    origin: metricsSettled.value.origin,
+                    fallbackWarning: metricsSettled.value.fallbackWarning,
+                  }
+                : { origin: null, fallbackWarning: null },
+            ],
+          );
+        setDataOrigin(effectiveOrigin);
+        setStatusBanner(nextBanner);
+
+        const detailResults = await Promise.allSettled(
           listRes.data.items.slice(0, 12).map(async (item) => {
-            const [detailRes, memRes] = await Promise.all([
+            const [detailSettled, memSettled] = await Promise.allSettled([
               service.getIncidentDetail(item.incident_id),
               service.getIncidentMemories(item.incident_id),
             ]);
             return {
               id: item.incident_id,
-              detail: detailRes.data,
-              memories: memRes.data.items,
+              detailSettled,
+              memSettled,
             };
           }),
         );
         if (
+          !mountedRef.current ||
           epoch !== sessionEpochRef.current ||
           !isAuthorizedSession(userRef.current, isDemoAuthAllowed())
         ) {
           return;
         }
 
-        const nextDetails: Record<string, IncidentDetailResponse> = {};
-        const nextMemories: Record<string, MemoryReferenceItem[]> = {};
-        for (const entry of detailPairs) {
-          nextDetails[entry.id] = entry.detail;
-          nextMemories[entry.id] = entry.memories;
+        const nextDetailsPatch: Record<string, IncidentDetailResponse> = {};
+        const nextMemoriesPatch: Record<string, MemoryReferenceItem[]> = {};
+        const nextBankIdsPatch: Record<string, string> = {};
+        const notFoundIds = new Set<string>();
+        for (const entry of detailResults) {
+          if (entry.status !== "fulfilled") continue;
+          const { id, detailSettled, memSettled } = entry.value;
+          if (
+            (detailSettled.status === "rejected" && isUnauthorizedError(detailSettled.reason)) ||
+            (memSettled.status === "rejected" && isUnauthorizedError(memSettled.reason))
+          ) {
+            handleSessionExpired(
+              "Your operator session expired or was revoked. Please sign in again.",
+            );
+            return;
+          }
+          if (detailSettled.status === "rejected" && isNotFoundError(detailSettled.reason)) {
+            notFoundIds.add(id);
+          }
+          if (memSettled.status === "rejected" && isNotFoundError(memSettled.reason)) {
+            notFoundIds.add(id);
+          }
+          if (detailSettled.status === "fulfilled") {
+            nextDetailsPatch[id] = detailSettled.value.data;
+          }
+          if (memSettled.status === "fulfilled") {
+            nextMemoriesPatch[id] = memSettled.value.data.items;
+            nextBankIdsPatch[id] = memSettled.value.data.bank_id;
+          }
         }
-        setIncidentDetails(nextDetails);
-        setMemoriesByIncident(nextMemories);
+
+        const activeIds = new Set(listRes.data.items.map((item) => item.incident_id));
+        const pruneOptions = {
+          activeIds,
+          notFoundIds,
+          hasCompleteIncidentList: listRes.data.total <= listRes.data.items.length,
+        };
+        setIncidentDetails((prev) =>
+          pruneAndMergeIncidentCache(prev, nextDetailsPatch, pruneOptions),
+        );
+        setMemoriesByIncident((prev) =>
+          pruneAndMergeIncidentCache(prev, nextMemoriesPatch, pruneOptions),
+        );
+        setMemoryBankIdByIncident((prev) =>
+          pruneAndMergeIncidentCache(prev, nextBankIdsPatch, pruneOptions),
+        );
+        setLiveMemoryByIncident((prev) => pruneAndMergeIncidentCache(prev, {}, pruneOptions));
 
         const currentSelected = selectedIncidentIdRef.current;
         if (
           listRes.data.items.length > 0 &&
-          (!currentSelected || !listRes.data.items.some((item) => item.incident_id === currentSelected))
+          (!currentSelected ||
+            !listRes.data.items.some((item) => item.incident_id === currentSelected))
         ) {
           setSelectedIncidentId(listRes.data.items[0].incident_id);
+        }
+
+        if (primaryErrors.length > 0) {
+          const message =
+            primaryErrors[0] instanceof Error
+              ? primaryErrors[0].message
+              : "Some dashboard panels could not be refreshed.";
+          setActionError(`Partial refresh warning: ${message}`);
         }
       } catch (error) {
         handleProtectedError(error, "Failed to load dashboard data.", epoch);
@@ -364,7 +500,7 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
 
     refreshInFlightRef.current = run;
     return run;
-  }, [handleProtectedError, service]);
+  }, [handleProtectedError, handleSessionExpired, service]);
 
   const sessionAuthorized = shouldTriggerProtectedFetch({
     authLoading,
@@ -396,30 +532,111 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
     [service],
   );
 
+  const refreshIncidentMemories = useCallback(
+    async (incidentId: string, refresh = false): Promise<IncidentMemoriesResponse | null> => {
+      if (!isAuthorizedSession(userRef.current, isDemoAuthAllowed())) return null;
+      const inflightKey = `${incidentId}:${refresh ? "1" : "0"}`;
+      const existingPromise = memoryRefreshInFlightRef.current.get(inflightKey);
+      if (existingPromise) {
+        return existingPromise;
+      }
+
+      const epoch = sessionEpochRef.current;
+      const promise = (async () => {
+        try {
+          const memRes = await service.getIncidentMemories(incidentId, refresh);
+          if (!mountedRef.current || epoch !== sessionEpochRef.current) return null;
+          setMemoriesByIncident((prev) => ({ ...prev, [incidentId]: memRes.data.items }));
+          setMemoryBankIdByIncident((prev) => ({ ...prev, [incidentId]: memRes.data.bank_id }));
+          if (refresh) {
+            setLiveMemoryByIncident((prev) => ({ ...prev, [incidentId]: memRes.data }));
+          }
+          if (memRes.origin === "mock_adapter") {
+            setDataOrigin("mock_adapter");
+            if (memRes.fallbackWarning) {
+              setStatusBanner(memRes.fallbackWarning);
+            }
+          }
+          return memRes.data;
+        } catch (error) {
+          if (!mountedRef.current || epoch !== sessionEpochRef.current) return null;
+          handleProtectedError(error, "Failed to retrieve Hindsight memory evidence.", epoch);
+          return null;
+        } finally {
+          memoryRefreshInFlightRef.current.delete(inflightKey);
+        }
+      })();
+      memoryRefreshInFlightRef.current.set(inflightKey, promise);
+      return promise;
+    },
+    [handleProtectedError, service],
+  );
+
   const loadIncidentDetail = useCallback(
     async (incidentId: string): Promise<IncidentDetailResponse | null> => {
       if (!isAuthorizedSession(userRef.current, isDemoAuthAllowed())) return null;
       const epoch = sessionEpochRef.current;
       try {
-        const [detailRes, memRes] = await Promise.all([
+        const [detailSettled, memSettled] = await Promise.allSettled([
           service.getIncidentDetail(incidentId),
           service.getIncidentMemories(incidentId),
         ]);
-        if (epoch !== sessionEpochRef.current) return null;
-        setIncidentDetails((prev) => ({ ...prev, [incidentId]: detailRes.data }));
-        setMemoriesByIncident((prev) => ({ ...prev, [incidentId]: memRes.data.items }));
-        return detailRes.data;
+        if (!mountedRef.current || epoch !== sessionEpochRef.current) return null;
+        if (
+          (memSettled.status === "rejected" && isUnauthorizedError(memSettled.reason)) ||
+          (detailSettled.status === "rejected" && isUnauthorizedError(detailSettled.reason))
+        ) {
+          handleSessionExpired("Your operator session expired or was revoked. Please sign in again.");
+          return null;
+        }
+        if (detailSettled.status === "rejected" && isNotFoundError(detailSettled.reason)) {
+          setIncidentDetails((prev) => {
+            if (!(incidentId in prev)) return prev;
+            const next = { ...prev };
+            delete next[incidentId];
+            return next;
+          });
+          setMemoriesByIncident((prev) => {
+            if (!(incidentId in prev)) return prev;
+            const next = { ...prev };
+            delete next[incidentId];
+            return next;
+          });
+        }
+        if (memSettled.status === "fulfilled") {
+          setMemoriesByIncident((prev) => ({
+            ...prev,
+            [incidentId]: memSettled.value.data.items,
+          }));
+          setMemoryBankIdByIncident((prev) => ({
+            ...prev,
+            [incidentId]: memSettled.value.data.bank_id,
+          }));
+          if (memSettled.value.origin === "mock_adapter") {
+            setDataOrigin("mock_adapter");
+            if (memSettled.value.fallbackWarning) {
+              setStatusBanner(memSettled.value.fallbackWarning);
+            }
+          }
+        }
+        if (detailSettled.status === "fulfilled") {
+          setIncidentDetails((prev) => ({ ...prev, [incidentId]: detailSettled.value.data }));
+          return detailSettled.value.data;
+        }
+        handleProtectedError(detailSettled.reason, "Failed to load incident details.", epoch);
+        return null;
       } catch (error) {
         handleProtectedError(error, "Failed to load incident details.", epoch);
         return null;
       }
     },
-    [handleProtectedError, service],
+    [handleProtectedError, handleSessionExpired, service],
   );
 
   const createIncident = useCallback(
     async (
       payload: Omit<CreateIncidentRequest, "organization_id">,
+      options?: { idempotencyKey?: string },
     ): Promise<IncidentDetailResponse | null> => {
       if (!isAuthorizedSession(userRef.current, isDemoAuthAllowed())) return null;
       const epoch = sessionEpochRef.current;
@@ -433,16 +650,40 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
       setActionLoading(true);
       setActionError(null);
       try {
-        const createdRes = await service.createIncident({
-          ...payload,
-          organization_id: resolvedOrgId,
+        const createdRes = await service.createIncident(
+          {
+            ...payload,
+            organization_id: resolvedOrgId,
+          },
+          options,
+        );
+        if (epoch !== sessionEpochRef.current) return null;
+        const created = createdRes.data;
+        const fallbackDetail: IncidentDetailResponse = {
+          ...created,
+          latest_analysis: null,
+          feedback_history: [],
+        };
+        setDataOrigin(createdRes.origin);
+        setStatusBanner(createdRes.fallbackWarning);
+        setSelectedIncidentId(created.incident_id);
+        setIncidentDetails((prev) => ({ ...prev, [created.incident_id]: fallbackDetail }));
+        setIncidents((prev) => {
+          const summary: IncidentSummaryItem = {
+            incident_id: created.incident_id,
+            title: created.title,
+            service_name: created.service_name,
+            environment: created.environment,
+            severity: created.classified_severity ?? created.reported_severity ?? "medium",
+            status: created.status,
+            created_at: created.created_at,
+            updated_at: created.updated_at,
+          };
+          return [summary, ...prev.filter((item) => item.incident_id !== created.incident_id)];
         });
-        if (epoch !== sessionEpochRef.current) return null;
-        const detail = await loadIncidentDetail(createdRes.data.incident_id);
-        await refreshDashboard();
-        if (epoch !== sessionEpochRef.current) return null;
-        setSelectedIncidentId(createdRes.data.incident_id);
-        return detail;
+        // Single non-fatal background dashboard sync (includes newly created detail at index 0).
+        void refreshDashboard();
+        return fallbackDetail;
       } catch (error) {
         handleProtectedError(error, "Failed to create incident.", epoch);
         return null;
@@ -450,7 +691,7 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
         if (epoch === sessionEpochRef.current) setActionLoading(false);
       }
     },
-    [handleProtectedError, loadIncidentDetail, refreshDashboard, service],
+    [handleProtectedError, refreshDashboard, service],
   );
 
   const runAnalysis = useCallback(
@@ -467,8 +708,33 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
         if (epoch !== sessionEpochRef.current) return null;
         setDataOrigin(res.origin);
         setStatusBanner(res.fallbackWarning);
-        await loadIncidentDetail(incidentId);
-        await refreshDashboard();
+        setIncidentDetails((prev) => {
+          const existing = prev[incidentId];
+          if (!existing) return prev;
+          return {
+            ...prev,
+            [incidentId]: {
+              ...existing,
+              classified_severity:
+                res.data.analysis_status !== "failed"
+                  ? res.data.severity
+                  : existing.classified_severity,
+              status:
+                res.data.analysis_status !== "failed" && existing.status === "open"
+                  ? "investigating"
+                  : existing.status,
+              latest_analysis: res.data,
+            },
+          };
+        });
+        const inTopTwelve = incidentsRef.current
+          .slice(0, 12)
+          .some((item) => item.incident_id === incidentId);
+        if (inTopTwelve) {
+          void refreshDashboard();
+        } else {
+          void loadIncidentDetail(incidentId);
+        }
         return epoch === sessionEpochRef.current ? res.data : null;
       } catch (error) {
         handleProtectedError(error, "Incident analysis failed.", epoch);
@@ -520,8 +786,48 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
         if (epoch !== sessionEpochRef.current) return null;
         setDataOrigin(res.origin);
         setStatusBanner(res.fallbackWarning);
-        await loadIncidentDetail(incidentId);
-        await refreshDashboard();
+        // Optimistically update feedback_history & status before background reconciliation.
+        const isVerifiedResolution =
+          payload.outcome === "resolved" &&
+          Boolean(payload.confirmed_root_cause?.trim() || payload.successful_fix?.trim());
+        setIncidentDetails((prev) => {
+          const existing = prev[incidentId];
+          if (!existing) return prev;
+          const optimisticRecord = {
+            feedback_id: res.data.feedback_id,
+            analysis_id: payload.analysis_id ?? null,
+            incident_id: incidentId,
+            outcome: res.data.outcome,
+            confirmed_root_cause: payload.confirmed_root_cause ?? null,
+            successful_fix: payload.successful_fix ?? null,
+            failed_fixes: [...payload.failed_fixes],
+            recommendation_helpful: payload.recommendation_helpful,
+            engineer_notes: payload.engineer_notes ?? null,
+            retained_in_memory: res.data.memory_retained,
+            memory_reference_id: res.data.memory_reference_id,
+            created_at: res.data.created_at,
+          };
+          const deduped = existing.feedback_history.filter(
+            (fb) => fb.feedback_id !== res.data.feedback_id,
+          );
+          return {
+            ...prev,
+            [incidentId]: {
+              ...existing,
+              status: isVerifiedResolution ? "resolved" : existing.status,
+              feedback_history: [...deduped, optimisticRecord],
+            },
+          };
+        });
+        // Single non-fatal background sync (avoid redundant overlapping detail + dashboard calls).
+        const inTopTwelve = incidentsRef.current
+          .slice(0, 12)
+          .some((item) => item.incident_id === incidentId);
+        if (inTopTwelve) {
+          void refreshDashboard();
+        } else {
+          void loadIncidentDetail(incidentId);
+        }
         return epoch === sessionEpochRef.current ? res.data : null;
       } catch (error) {
         handleProtectedError(error, "Failed to submit feedback.", epoch);
@@ -660,6 +966,8 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
         incidents,
         incidentDetails,
         memoriesByIncident,
+        memoryBankIdByIncident,
+        liveMemoryByIncident,
         metrics,
         selectedIncidentId,
         setSelectedIncidentId,
@@ -670,6 +978,7 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
         clearActionError: () => setActionError(null),
         refreshDashboard,
         loadIncidentDetail,
+        refreshIncidentMemories,
         createIncident,
         runAnalysis,
         runComparison,

@@ -29,11 +29,18 @@ export interface ListIncidentsParams {
   offset?: number;
 }
 
+export interface CreateIncidentOptions {
+  idempotencyKey?: string;
+}
+
 export interface SentinelApiClient {
   getHealth(): Promise<HealthResponse>;
   listIncidents(params?: ListIncidentsParams): Promise<IncidentListResponse>;
   getIncidentDetail(incidentId: string): Promise<IncidentDetailResponse>;
-  createIncident(payload: CreateIncidentRequest): Promise<Incident>;
+  createIncident(
+    payload: CreateIncidentRequest,
+    options?: CreateIncidentOptions,
+  ): Promise<Incident>;
   analyzeIncident(
     incidentId: string,
     payload: AnalyzeIncidentRequest,
@@ -61,8 +68,8 @@ export class HttpSentinelApiClient implements SentinelApiClient {
   private readonly http: AxiosInstance;
 
   constructor(baseUrl: string, getAccessToken: () => string | null) {
-    const rawTimeout = Number(import.meta.env.VITE_API_TIMEOUT_MS ?? "15000");
-    const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : 15000;
+    const rawTimeout = Number(import.meta.env.VITE_API_TIMEOUT_MS ?? "45000");
+    const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : 45000;
     this.http = createSentinelHttpClient(baseUrl, getAccessToken, timeoutMs);
   }
 
@@ -88,15 +95,21 @@ export class HttpSentinelApiClient implements SentinelApiClient {
 
   async getIncidentDetail(incidentId: string): Promise<IncidentDetailResponse> {
     const { data } = await this.http.get<IncidentDetailResponse>(
-      `/api/v1/incidents/${incidentId}`,
+      `/api/v1/incidents/${encodeURIComponent(incidentId)}`,
     );
     const obj = assertJsonObject(data, "/api/v1/incidents/{id}");
     assertContract(typeof obj.incident_id === "string", "GET /api/v1/incidents/{id}");
     return data;
   }
 
-  async createIncident(payload: CreateIncidentRequest): Promise<Incident> {
-    const { data } = await this.http.post<Incident>("/api/v1/incidents", payload);
+  async createIncident(
+    payload: CreateIncidentRequest,
+    options: CreateIncidentOptions = {},
+  ): Promise<Incident> {
+    const config = options.idempotencyKey
+      ? { headers: { "Idempotency-Key": options.idempotencyKey } }
+      : undefined;
+    const { data } = await this.http.post<Incident>("/api/v1/incidents", payload, config);
     const obj = assertJsonObject(data, "POST /api/v1/incidents");
     assertContract(typeof obj.incident_id === "string", "POST /api/v1/incidents");
     return data;
@@ -107,7 +120,7 @@ export class HttpSentinelApiClient implements SentinelApiClient {
     payload: AnalyzeIncidentRequest,
   ): Promise<IncidentAnalysisResponse> {
     const { data } = await this.http.post<IncidentAnalysisResponse>(
-      `/api/v1/incidents/${incidentId}/analyze`,
+      `/api/v1/incidents/${encodeURIComponent(incidentId)}/analyze`,
       payload,
     );
     const obj = assertJsonObject(data, "POST /api/v1/incidents/{id}/analyze");
@@ -123,7 +136,7 @@ export class HttpSentinelApiClient implements SentinelApiClient {
     payload: SubmitFeedbackRequest,
   ): Promise<SubmitFeedbackResponse> {
     const { data } = await this.http.post<SubmitFeedbackResponse>(
-      `/api/v1/incidents/${incidentId}/feedback`,
+      `/api/v1/incidents/${encodeURIComponent(incidentId)}/feedback`,
       payload,
     );
     const obj = assertJsonObject(data, "POST /api/v1/incidents/{id}/feedback");
@@ -136,7 +149,7 @@ export class HttpSentinelApiClient implements SentinelApiClient {
     refresh = false,
   ): Promise<IncidentMemoriesResponse> {
     const { data } = await this.http.get<IncidentMemoriesResponse>(
-      `/api/v1/incidents/${incidentId}/memories`,
+      `/api/v1/incidents/${encodeURIComponent(incidentId)}/memories`,
       { params: refresh ? { refresh: true } : undefined },
     );
     const obj = assertJsonObject(data, "GET /api/v1/incidents/{id}/memories");

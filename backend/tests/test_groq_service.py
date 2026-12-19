@@ -128,7 +128,7 @@ def test_groq_falls_back_to_json_object_and_secondary_model_on_errors(
         memory_enabled=False,
     )
 
-    assert result.model_used == "qwen/qwen3-32b"
+    assert result.model_used == "qwen/qwen3.8-27b"
     assert any("fell back" in w.lower() for w in result.warnings)
     assert len(fake_client.calls) == 3
     assert fake_client.calls[2]["response_format"] == {"type": "json_object"}

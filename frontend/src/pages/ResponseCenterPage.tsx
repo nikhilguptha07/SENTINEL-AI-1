@@ -127,7 +127,9 @@ export function ResponseCenterPage() {
 
           <div className="flex flex-wrap items-center gap-2.5">
             {detail ? (
-              <SeverityBadge severity={detail.classified_severity ?? detail.reported_severity} />
+              <SeverityBadge
+                severity={detail.classified_severity ?? detail.reported_severity ?? "medium"}
+              />
             ) : null}
             <Button
               size="sm"

@@ -13,8 +13,12 @@ Confirm your target is an **isolated non-production Supabase project** (never ru
 1. `database/migrations/0001_initial_schema.sql` — Core tables (`profiles`, `organizations`, `organization_members`, `incidents`, `incident_analyses`, `incident_feedback`, `memory_references`) and base indexes.
 2. `database/migrations/0002_auth_triggers_constraints_and_indexes.sql` — `is_demo` flag, `set_updated_at()` triggers, cross-organization parent consistency triggers, `on_auth_user_created` profile/org provisioning trigger, data-quality checks, and query indexes.
 3. `database/migrations/0003_feedback_retention_jobs.sql` — `feedback_retention_jobs` table, lease/idempotency indexes, `updated_at` trigger, and parent consistency trigger.
-4. `database/policies/0002_rls_hardening.sql` — Enables Row-Level Security on all 7 core tables, pins `search_path` on `SECURITY DEFINER` helpers, revokes `anon` table privileges, enforces column-level `UPDATE` grants and `incidents.organization_id` immutability, enforces owner-only role/transfer RPCs, and drops any legacy `0001_rls_policies.sql` policies *(skip `database/policies/0001_rls_policies.sql`; `0002_rls_hardening.sql` intentionally supersedes it)*.
-5. `database/policies/0003_feedback_retention_jobs_rls.sql` — Enables RLS on `feedback_retention_jobs` and configures `authenticated` (`SELECT`) + `service_role` grants.
+4. `database/migrations/0004_atomic_feedback_retention_rpc.sql` *(proposed hardening — required for Supabase feedback retention finalization)* — Single-transaction `complete_feedback_retention_job_atomic` RPC (`service_role` only) guaranteeing stale workers cannot write `memory_references` or `incident_feedback.retained_in_memory = true`.
+5. `database/migrations/0005_incident_idempotency_keys.sql` *(proposed hardening — required for `Idempotency-Key` header on `POST /api/v1/incidents`)* — `incident_idempotency_keys` table (24-hour TTL) and `create_incident_idempotent` RPC (`service_role` only).
+6. `database/policies/0002_rls_hardening.sql` — Enables Row-Level Security on all 7 core tables, pins `search_path` on `SECURITY DEFINER` helpers, revokes `anon` table privileges, enforces column-level `UPDATE` grants and `incidents.organization_id` immutability, enforces owner-only role/transfer RPCs, and drops any legacy `0001_rls_policies.sql` policies *(skip `database/policies/0001_rls_policies.sql`; `0002_rls_hardening.sql` intentionally supersedes it)*.
+7. `database/policies/0003_feedback_retention_jobs_rls.sql` — Enables RLS on `feedback_retention_jobs` and configures `authenticated` (`SELECT`) + `service_role` grants.
+8. `database/policies/0004_feedback_retention_jobs_column_grants.sql` *(proposed hardening)* — Restricts `authenticated` `SELECT` on `feedback_retention_jobs` so internal worker fencing columns (`claim_token`, `claimed_by_worker`, `lease_expires_at`) are never readable directly via PostgREST. **Important:** authenticated callers must NOT use `select=*` once applied. Review and approve before applying.
+9. `database/policies/0005_incidents_forensic_column_grants.sql` *(proposed hardening — M-01)* — Restricts direct `authenticated` `SELECT` on `incidents.description` and `incidents.error_logs` so ordinary members cannot bypass FastAPI's `sanitize_incident_for_role` redaction boundary via PostgREST. **Important:** authenticated callers must NOT use `select=*` on `public.incidents` once applied; all incident reads/writes go through FastAPI. Review and approve before applying.
 
 > **Note:** Because this repository uses standalone SQL files under `database/` rather than a `supabase/` CLI directory, `supabase_migrations.schema_migrations` will not exist unless managed separately by Supabase CLI.
 > **Do NOT enable `pgvector` or replace Hindsight Cloud with PostgreSQL vector search.** Structured relational records live in Supabase; AI memory lives in Hindsight Cloud.
@@ -33,10 +37,15 @@ In **Supabase Dashboard -> Authentication -> URL Configuration**:
 - **Redirect URLs:** Add `http://localhost:5173/**` and `https://<your-app>.vercel.app/**`.
 - **Email Auth:** Keep Email/Password enabled. Note that `handle_new_user()` automatically creates `public.profiles` and joins `550e8400-e29b-41d4-a716-446655440000` ONLY when `is_demo = true`, while creating an isolated private organization for all other signups.
 
-### D. Verify Connectivity & RLS Enforcement
+### D. Verify Connectivity, Schema & Authenticated Column Grants
 ```bash
 python scripts/verify_supabase.py --require-live
 ```
+Service-role schema checks alone do **not** prove `authenticated` column-grant restrictions (`0004`/`0005`). To run the opt-in negative check, supply a short-lived non-production member JWT via `SUPABASE_TEST_MEMBER_JWT` (never logged or printed):
+```bash
+SUPABASE_TEST_MEMBER_JWT=<short-lived-non-prod-jwt> python scripts/verify_supabase.py --require-live
+```
+Once `0004` and `0005` are applied, direct PostgREST `authenticated` queries must explicitly name allowed columns and must **never** use `select=*` (PostgreSQL returns SQLSTATE `42501`).
 
 ---
 
@@ -44,9 +53,10 @@ python scripts/verify_supabase.py --require-live
 
 1. Sign in to **Hindsight Cloud Console**: https://ui.hindsight.vectorize.io/
 2. Generate an API key (`hsk_...`) and set:
-   - `HINDSIGHT_BASE_URL=https://api.hindsight.vectorize.io` *(note: live verification scripts also accept `HINDSIGHT_API_URL` as an alias)*
+   - `HINDSIGHT_BASE_URL=https://api.hindsight.vectorize.io`
    - `HINDSIGHT_API_KEY=<your_hindsight_api_key>` *(server-side only)*
-   - `HINDSIGHT_BANK_ID=sentinel-default-org` *(fallback only; active tenant banks always use `sentinel-org-<organization_id>`)*
+   - `HINDSIGHT_TIMEOUT=8.0` and `HINDSIGHT_MAX_ATTEMPTS=1` *(aligned with frontend `VITE_API_TIMEOUT_MS=45000`)*
+   - Active tenant banks always use `sentinel-org-<organization_id>`. `HINDSIGHT_BANK_ID` is retained only as a deprecated legacy env var and is not used to route requests.
 3. Optional: Retain the verified synthetic demo resolutions into Hindsight Cloud for the demo org (`sentinel-org-550e8400-e29b-41d4-a716-446655440000`):
    ```bash
    python scripts/seed_synthetic_data.py --seed-hindsight
@@ -71,16 +81,21 @@ Create a **Web Service** on Render (Free tier unless approved otherwise) connect
 - **Health Check Path:** `/health`
 - **Required Environment Variables (Render Dashboard -> Environment):**
   - `APP_ENV=production`
-  - `CORS_ORIGINS=https://<your-vercel-domain>.vercel.app,http://localhost:5173`
+  - `CORS_ORIGINS=https://<your-vercel-domain>.vercel.app` *(do NOT include `http://localhost:5173` in production)*
   - `GROQ_API_KEY=<server-side secret>`
   - `GROQ_MODEL=openai/gpt-oss-120b`
+  - `GROQ_FALLBACK_MODEL=qwen/qwen3.8-27b`
+  - `GROQ_TIMEOUT_SECONDS=10.0`
+  - `GROQ_MAX_RETRIES=0`
   - `HINDSIGHT_API_KEY=<server-side secret>`
   - `HINDSIGHT_BASE_URL=https://api.hindsight.vectorize.io`
-  - `HINDSIGHT_BANK_ID=sentinel-default-org`
+  - `HINDSIGHT_TIMEOUT=8.0`
+  - `HINDSIGHT_MAX_ATTEMPTS=1`
   - `SUPABASE_URL=https://<project-ref>.supabase.co`
   - `SUPABASE_ANON_KEY=<supabase-anon-key>`
   - `SUPABASE_SERVICE_ROLE_KEY=<server-side secret>`
   - `STORAGE_BACKEND_MODE=supabase`
+  - `PYTHON_VERSION=3.11.11`
 
 Verify after deploy:
 ```bash

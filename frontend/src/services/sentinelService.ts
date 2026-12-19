@@ -1,4 +1,5 @@
 import {
+  type CreateIncidentOptions,
   HttpSentinelApiClient,
   type ListIncidentsParams,
   type SentinelApiClient,
@@ -85,14 +86,18 @@ export class SentinelService {
     this.mode = mode;
   }
 
-  private shouldFallback(error: unknown): boolean {
+  private shouldFallback(error: unknown, isMutation = false): boolean {
     if (!this.allowMockFallback || this.mode !== "auto") return false;
-    if (!(error instanceof SentinelApiError)) return true;
-    // Network unreachable, timeout, method mismatch from an unrelated local port-8000 host,
-    // or unimplemented backend endpoint while backend is in progress.
+    if (!(error instanceof SentinelApiError)) return !isMutation;
+    if (error.code === "CONFIG_ERROR") return false;
+    // Never silently fake a failed backend mutation with mock adapter state.
+    if (isMutation) {
+      return false;
+    }
+    // Network unreachable, method mismatch from an unrelated local host,
+    // or unimplemented backend endpoint while developing locally.
     return (
       error.status === 0 ||
-      error.status === 404 ||
       error.status === 405 ||
       error.status === 501 ||
       error.status >= 502
@@ -101,6 +106,7 @@ export class SentinelService {
 
   private async execute<T>(
     operation: (client: SentinelApiClient) => Promise<T>,
+    options: { isMutation?: boolean } = {},
   ): Promise<ServiceCallResult<T>> {
     if (this.mode === "mock" && this.allowMockFallback) {
       return {
@@ -118,7 +124,7 @@ export class SentinelService {
         fallbackWarning: null,
       };
     } catch (error) {
-      if (this.shouldFallback(error)) {
+      if (this.shouldFallback(error, options.isMutation)) {
         const data = await operation(this.mockClient);
         return {
           data,
@@ -143,22 +149,25 @@ export class SentinelService {
     return this.execute((c) => c.getIncidentDetail(incidentId));
   }
 
-  createIncident(payload: CreateIncidentRequest): Promise<ServiceCallResult<Incident>> {
-    return this.execute((c) => c.createIncident(payload));
+  createIncident(
+    payload: CreateIncidentRequest,
+    options?: CreateIncidentOptions,
+  ): Promise<ServiceCallResult<Incident>> {
+    return this.execute((c) => c.createIncident(payload, options), { isMutation: true });
   }
 
   analyzeIncident(
     incidentId: string,
     payload: AnalyzeIncidentRequest,
   ): Promise<ServiceCallResult<IncidentAnalysisResponse>> {
-    return this.execute((c) => c.analyzeIncident(incidentId, payload));
+    return this.execute((c) => c.analyzeIncident(incidentId, payload), { isMutation: true });
   }
 
   submitFeedback(
     incidentId: string,
     payload: SubmitFeedbackRequest,
   ): Promise<ServiceCallResult<SubmitFeedbackResponse>> {
-    return this.execute((c) => c.submitFeedback(incidentId, payload));
+    return this.execute((c) => c.submitFeedback(incidentId, payload), { isMutation: true });
   }
 
   getIncidentMemories(

@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { CheckCircle2, MessageSquarePlus, Plus, Trash2 } from "lucide-react";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -39,7 +39,23 @@ export function FeedbackPage() {
   const [helpful, setHelpful] = useState(true);
   const [engineerNotes, setEngineerNotes] = useState("");
   const [retainInMemory, setRetainInMemory] = useState(true);
-  const [submittedResult, setSubmittedResult] = useState<SubmitFeedbackResponse | null>(null);
+  const [submittedResult, setSubmittedResult] = useState<{
+    response: SubmitFeedbackResponse;
+    requestedRetain: boolean;
+  } | null>(null);
+  const submittingRef = useRef(false);
+
+  useEffect(() => {
+    setOutcome("resolved");
+    setConfirmedRootCause("");
+    setSuccessfulFix("");
+    setFailedFixInput("");
+    setFailedFixes([]);
+    setHelpful(true);
+    setEngineerNotes("");
+    setRetainInMemory(true);
+    setSubmittedResult(null);
+  }, [selectedIncidentId]);
 
   const addFailedFix = () => {
     const trimmed = failedFixInput.trim();
@@ -50,25 +66,31 @@ export function FeedbackPage() {
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!selectedIncidentId) return;
+    if (!selectedIncidentId || submittingRef.current || actionLoading) return;
 
-    const result = await submitFeedback(selectedIncidentId, {
-      analysis_id: detail?.latest_analysis?.analysis_id,
-      outcome,
-      confirmed_root_cause: confirmedRootCause.trim() || undefined,
-      successful_fix: successfulFix.trim() || undefined,
-      failed_fixes: failedFixes,
-      recommendation_helpful: helpful,
-      engineer_notes: engineerNotes.trim() || undefined,
-      retain_in_memory: retainInMemory,
-    });
+    const requestedRetain = retainInMemory;
+    submittingRef.current = true;
+    try {
+      const result = await submitFeedback(selectedIncidentId, {
+        analysis_id: detail?.latest_analysis?.analysis_id,
+        outcome,
+        confirmed_root_cause: confirmedRootCause.trim() || undefined,
+        successful_fix: successfulFix.trim() || undefined,
+        failed_fixes: failedFixes,
+        recommendation_helpful: helpful,
+        engineer_notes: engineerNotes.trim() || undefined,
+        retain_in_memory: requestedRetain,
+      });
 
-    if (result) {
-      setSubmittedResult(result);
-      setConfirmedRootCause("");
-      setSuccessfulFix("");
-      setFailedFixes([]);
-      setEngineerNotes("");
+      if (result) {
+        setSubmittedResult({ response: result, requestedRetain });
+        setConfirmedRootCause("");
+        setSuccessfulFix("");
+        setFailedFixes([]);
+        setEngineerNotes("");
+      }
+    } finally {
+      submittingRef.current = false;
     }
   };
 
@@ -86,12 +108,36 @@ export function FeedbackPage() {
         <CardContent>
           <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
             {submittedResult ? (
-              <Alert variant="success" title="Feedback Recorded">
-                Outcome <strong>{submittedResult.outcome}</strong> saved (`
-                {submittedResult.feedback_id.slice(0, 8)}`).
-                {submittedResult.memory_retained
-                  ? ` Retained in Hindsight as ${submittedResult.memory_reference_id}.`
-                  : " Memory retention was disabled for this submission."}
+              <Alert
+                variant={
+                  submittedResult.requestedRetain && !submittedResult.response.memory_retained
+                    ? "warning"
+                    : "success"
+                }
+                title={
+                  submittedResult.requestedRetain && !submittedResult.response.memory_retained
+                    ? "Feedback Saved — Hindsight Retention Failed"
+                    : "Feedback Recorded"
+                }
+              >
+                <div className="space-y-1.5">
+                  <p>
+                    Outcome <strong>{submittedResult.response.outcome}</strong> saved (`
+                    {submittedResult.response.feedback_id.slice(0, 8)}`).{" "}
+                    {submittedResult.response.memory_retained
+                      ? `Retained in Hindsight as ${submittedResult.response.memory_reference_id ?? "documented reference"}.`
+                      : submittedResult.requestedRetain
+                        ? "Hindsight memory retention did NOT succeed; feedback is persisted in the database only."
+                        : "Memory retention was disabled for this submission."}
+                  </p>
+                  {submittedResult.response.warnings.length > 0 ? (
+                    <ul className="list-disc space-y-0.5 pl-4 text-xs">
+                      {submittedResult.response.warnings.map((w, idx) => (
+                        <li key={idx}>{w}</li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </div>
               </Alert>
             ) : null}
 
@@ -237,6 +283,14 @@ export function FeedbackPage() {
               />
             </div>
 
+            {outcome === "resolved" && !confirmedRootCause.trim() && !successfulFix.trim() ? (
+              <Alert variant="info" title="Epistemic Verification Notice">
+                Without a confirmed root cause or successful fix description, this record will be
+                stored as an <strong>unverified observation</strong> rather than a verified fix in
+                Hindsight.
+              </Alert>
+            ) : null}
+
             <div className="flex justify-end">
               <Button type="submit" disabled={actionLoading || !selectedIncidentId}>
                 <MessageSquarePlus className="h-4 w-4" aria-hidden="true" />
@@ -290,9 +344,13 @@ export function FeedbackPage() {
                     <strong>Failed Fixes:</strong> {fb.failed_fixes.join("; ")}
                   </p>
                 ) : null}
-                {fb.memory_retained ? (
-                  <Badge variant="cyan">Retained: {fb.memory_reference_id}</Badge>
-                ) : null}
+                {fb.retained_in_memory ?? fb.memory_retained ? (
+                  <Badge variant="cyan">
+                    Retained{fb.memory_reference_id ? `: ${fb.memory_reference_id}` : " in Hindsight"}
+                  </Badge>
+                ) : (
+                  <Badge variant="neutral">Not Retained in Hindsight</Badge>
+                )}
               </div>
             ))
           )}

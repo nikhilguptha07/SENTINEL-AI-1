@@ -7,7 +7,14 @@ import { useSentinelStore } from "@/hooks/useSentinelStore";
 import { getPublicConfigSummary, isMockFallbackAllowed } from "@/lib/supabase";
 import type { AdapterMode } from "@/types/api";
 
-function CheckStatusBadge({ ok }: { ok: boolean }) {
+function CheckStatusBadge({ ok }: { ok: boolean | null }) {
+  if (ok === null) {
+    return (
+      <Badge variant="amber">
+        <span>Unavailable</span>
+      </Badge>
+    );
+  }
   return (
     <Badge variant={ok ? "teal" : "neutral"}>
       {ok ? (
@@ -124,7 +131,11 @@ export function SettingsPage() {
 
           <Alert variant={dataOrigin === "live_backend" ? "success" : "info"}>
             Active Data Origin: <strong>{dataOrigin}</strong> · Configured Backend URL:{" "}
-            <code className="font-mono">{publicConfig.apiBaseUrl}</code>
+            <code className="font-mono">
+              {publicConfig.apiBaseUrlConfigured
+                ? publicConfig.apiBaseUrl
+                : "MISSING (set VITE_API_BASE_URL)"}
+            </code>
           </Alert>
         </CardContent>
       </Card>
@@ -152,19 +163,19 @@ export function SettingsPage() {
           </div>
           <div className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-canvas/60 p-3 text-xs">
             <span>Shared Memory Package</span>
-            <CheckStatusBadge ok={Boolean(backendHealth?.checks?.memory_module_importable)} />
+            <CheckStatusBadge ok={backendHealth ? backendHealth.checks.memory_module_importable : null} />
           </div>
           <div className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-canvas/60 p-3 text-xs">
             <span>Groq LLM Configured</span>
-            <CheckStatusBadge ok={Boolean(backendHealth?.checks?.groq_configured)} />
+            <CheckStatusBadge ok={backendHealth ? backendHealth.checks.groq_configured : null} />
           </div>
           <div className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-canvas/60 p-3 text-xs">
             <span>Hindsight Cloud Configured</span>
-            <CheckStatusBadge ok={Boolean(backendHealth?.checks?.hindsight_configured)} />
+            <CheckStatusBadge ok={backendHealth ? backendHealth.checks.hindsight_configured : null} />
           </div>
           <div className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-canvas/60 p-3 text-xs">
             <span>Supabase Backend Configured</span>
-            <CheckStatusBadge ok={Boolean(backendHealth?.checks?.supabase_configured)} />
+            <CheckStatusBadge ok={backendHealth ? backendHealth.checks.supabase_configured : null} />
           </div>
         </CardContent>
       </Card>

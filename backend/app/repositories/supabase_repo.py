@@ -262,11 +262,13 @@ class SupabaseIncidentRepository:
             "created_by": str(user_id),
             "title": safe_payload.title,
             "service_name": safe_payload.service_name,
-            "environment": str(safe_payload.environment),
+            "environment": str(getattr(safe_payload.environment, "value", safe_payload.environment)),
             "description": safe_payload.description,
             "error_logs": safe_payload.error_logs,
             "reported_severity": (
-                str(safe_payload.reported_severity) if safe_payload.reported_severity else None
+                str(getattr(safe_payload.reported_severity, "value", safe_payload.reported_severity))
+                if safe_payload.reported_severity
+                else None
             ),
             "status": IncidentStatus.OPEN.value,
             "metadata": safe_payload.metadata,
@@ -281,6 +283,108 @@ class SupabaseIncidentRepository:
         except Exception as exc:
             log_audit_event("database.error", operation="create_incident", error_type=type(exc).__name__, error=str(exc))
             raise AppError(503, "DATABASE_ERROR", "Failed to persist incident.") from None
+
+    def create_incident_idempotent(
+        self,
+        user_id: UUID,
+        payload: IncidentCreateRequest,
+        *,
+        idempotency_key: str,
+        request_fingerprint: str,
+        ttl_seconds: int = 86400,
+        now: datetime | None = None,
+    ) -> tuple[IncidentResponse, bool]:
+        """Atomically create or replay an incident using the PostgreSQL ``create_incident_idempotent`` RPC.
+
+        Fail-closed if migration ``0005_incident_idempotency_keys.sql`` has not been applied;
+        never substitutes non-atomic separate REST calls for idempotent creation.
+        """
+        self._require_org_member(user_id, payload.organization_id)
+        safe_payload = sanitize_incident_create_request(payload)
+        # Authoritative TTL/expiry uses PostgreSQL server clock now(); `now` is ignored on RPC.
+        del now
+        client = self._get_client()
+        if not callable(getattr(client, "rpc", None)):
+            raise AppError(
+                503,
+                "DATABASE_MIGRATION_REQUIRED",
+                (
+                    "Idempotent incident creation requires database migration "
+                    "0005_incident_idempotency_keys.sql (create_incident_idempotent RPC)."
+                ),
+            )
+        rpc_params: dict[str, Any] = {
+            "p_user_id": str(user_id),
+            "p_organization_id": str(safe_payload.organization_id),
+            "p_idempotency_key": idempotency_key,
+            "p_request_fingerprint": request_fingerprint,
+            "p_title": safe_payload.title,
+            "p_service_name": safe_payload.service_name,
+            "p_environment": str(getattr(safe_payload.environment, "value", safe_payload.environment)),
+            "p_description": safe_payload.description,
+            "p_error_logs": safe_payload.error_logs,
+            "p_reported_severity": (
+                str(getattr(safe_payload.reported_severity, "value", safe_payload.reported_severity))
+                if safe_payload.reported_severity
+                else None
+            ),
+            "p_metadata": safe_payload.metadata,
+            "p_ttl_seconds": max(int(ttl_seconds), 60),
+        }
+        try:
+            res = client.rpc("create_incident_idempotent", rpc_params).execute()
+            data = res.data
+            if isinstance(data, list):
+                data = data[0] if data else None
+            if not isinstance(data, dict) or not isinstance(data.get("incident"), dict):
+                raise AppError(
+                    503,
+                    "DATABASE_ERROR",
+                    "Idempotent incident creation returned an invalid payload.",
+                )
+            return self._incident_from_row(data["incident"]), bool(data.get("replayed", False))
+        except AppError:
+            raise
+        except Exception as exc:
+            err_code, err_msg = self._extract_pg_error_info(exc)
+            lowered = err_msg.lower()
+            if "idempotency_conflict" in lowered:
+                raise AppError(
+                    status_code=409,
+                    code="IDEMPOTENCY_CONFLICT",
+                    message=(
+                        "Idempotency-Key was already used with a different request payload "
+                        "for this organization."
+                    ),
+                ) from None
+            if "invalid_fingerprint" in lowered or err_code == "22023":
+                raise AppError(
+                    status_code=422,
+                    code="VALIDATION_ERROR",
+                    message="Invalid idempotency request fingerprint.",
+                ) from None
+            if "forbidden:" in lowered and (err_code == "42501" or not err_code):
+                raise AppError(
+                    status_code=403,
+                    code="FORBIDDEN",
+                    message="You do not have access to this organization.",
+                ) from None
+            if err_code == "PGRST202" or "could not find the function" in lowered:
+                raise AppError(
+                    503,
+                    "DATABASE_MIGRATION_REQUIRED",
+                    (
+                        "Idempotent incident creation requires database migration "
+                        "0005_incident_idempotency_keys.sql (create_incident_idempotent RPC)."
+                    ),
+                ) from None
+            log_audit_event(
+                "database.error",
+                operation="create_incident_idempotent",
+                error_type=type(exc).__name__,
+                error=err_msg,
+            )
+            raise AppError(503, "DATABASE_ERROR", "Failed to persist idempotent incident.") from None
 
     def get_incident(
         self,
@@ -468,7 +572,7 @@ class SupabaseIncidentRepository:
             "id": str(safe_analysis.analysis_id),
             "incident_id": str(safe_analysis.incident_id),
             "organization_id": str(organization_id),
-            "severity": str(safe_analysis.severity),
+            "severity": str(getattr(safe_analysis.severity, "value", safe_analysis.severity)),
             "summary": safe_analysis.summary,
             "root_cause_hypotheses": [
                 item.model_dump(mode="json") for item in safe_analysis.root_cause_hypotheses
@@ -493,7 +597,11 @@ class SupabaseIncidentRepository:
         try:
             res = self._get_client().table("incident_analyses").insert(row_payload).execute()
             if not res.data:
-                return safe_analysis
+                raise AppError(
+                    503,
+                    "DATABASE_ERROR",
+                    "Incident analysis persistence returned no record.",
+                )
             return self._analysis_from_row(res.data[0])
         except AppError:
             raise
@@ -609,7 +717,7 @@ class SupabaseIncidentRepository:
             "analysis_id": str(safe_payload.analysis_id) if safe_payload.analysis_id else None,
             "organization_id": str(organization_id),
             "submitted_by": str(user_id),
-            "outcome": str(safe_payload.outcome),
+            "outcome": str(getattr(safe_payload.outcome, "value", safe_payload.outcome)),
             "confirmed_root_cause": safe_payload.confirmed_root_cause,
             "successful_fix": safe_payload.successful_fix,
             "failed_fixes": safe_payload.failed_fixes,
@@ -794,6 +902,38 @@ class SupabaseIncidentRepository:
             raise AppError(503, "DATABASE_ERROR", "Failed to list memory references.") from None
 
     @staticmethod
+    def _extract_pg_error_info(exc: Exception) -> tuple[str, str]:
+        """Extract structured PostgreSQL/PostgREST error code and message without substring guesses."""
+        candidates: list[Any] = [exc]
+        orig = getattr(exc, "orig", None)
+        if orig is not None:
+            candidates.append(orig)
+        args = getattr(exc, "args", ())
+        if isinstance(args, tuple) and args and isinstance(args[0], dict):
+            candidates.append(args[0])
+
+        code = ""
+        messages: list[str] = []
+        for candidate in candidates:
+            if isinstance(candidate, dict):
+                cand_code = candidate.get("code") or candidate.get("pgcode")
+                cand_msg = candidate.get("message")
+                cand_detail = candidate.get("details")
+            else:
+                cand_code = getattr(candidate, "code", None) or getattr(candidate, "pgcode", None)
+                cand_msg = getattr(candidate, "message", None)
+                cand_detail = getattr(candidate, "details", None)
+            if not code and cand_code:
+                code = str(cand_code).strip().upper()
+            if cand_msg:
+                messages.append(str(cand_msg))
+            if cand_detail:
+                messages.append(str(cand_detail))
+        if not messages:
+            messages.append(str(exc))
+        return code, " ".join(part for part in messages if part)
+
+    @staticmethod
     def _is_unique_violation_error(exc: Exception) -> bool:
         """Return True only when ``exc`` indicates a PostgreSQL 23505 unique violation."""
         candidates: list[Any] = [exc]
@@ -893,10 +1033,13 @@ class SupabaseIncidentRepository:
             )
             .eq("id", str(job.job_id))
             .eq("organization_id", str(organization_id))
-            .eq("status", str(job.status))
+            .eq("status", str(getattr(job.status, "value", job.status)))
+            .eq("attempt_count", job.attempt_count)
         )
         if job.claim_token is not None:
             cas_query = cas_query.eq("claim_token", job.claim_token)
+        else:
+            cas_query = cas_query.is_("claim_token", "null")
         updated_res = cas_query.execute()
         if not updated_res.data:
             latest_job = self._fetch_retention_job(
@@ -1102,6 +1245,123 @@ class SupabaseIncidentRepository:
             log_audit_event("database.error", operation="complete_feedback_retention_job", error_type=type(exc).__name__, error=str(exc))
             raise AppError(503, "DATABASE_ERROR", "Failed to complete retention job.") from None
 
+    def finalize_feedback_retention_job(
+        self,
+        *,
+        job_id: UUID,
+        organization_id: UUID,
+        incident_id: UUID,
+        feedback_id: UUID,
+        user_id: UUID,
+        claim_token: str,
+        bank_id: str,
+        hindsight_document_id: str,
+        verified: bool,
+        summary: str | None,
+        metadata: dict[str, Any] | None = None,
+        existing_memory_reference_id: str | None = None,
+        now: datetime | None = None,
+    ) -> tuple[FeedbackRetentionJob, str]:
+        """Atomically complete retention via ``complete_feedback_retention_job_atomic`` PostgreSQL RPC.
+
+        Fail-closed if migration ``0004_atomic_feedback_retention_rpc.sql`` is missing:
+        never executes separate non-atomic PostgREST writes across ``memory_references``,
+        ``incident_feedback``, and ``feedback_retention_jobs``.
+        """
+        self._require_org_member(user_id, organization_id)
+        # Authoritative lease validation uses PostgreSQL server clock now(); `now` is ignored on RPC.
+        del now
+        client = self._get_client()
+        if not callable(getattr(client, "rpc", None)):
+            raise AppError(
+                503,
+                "DATABASE_MIGRATION_REQUIRED",
+                (
+                    "Atomic retention completion requires database migration "
+                    "0004_atomic_feedback_retention_rpc.sql (complete_feedback_retention_job_atomic RPC)."
+                ),
+            )
+        rpc_params: dict[str, Any] = {
+            "p_job_id": str(job_id),
+            "p_organization_id": str(organization_id),
+            "p_incident_id": str(incident_id),
+            "p_feedback_id": str(feedback_id),
+            "p_claim_token": claim_token,
+            "p_bank_id": bank_id,
+            "p_hindsight_document_id": hindsight_document_id,
+            "p_verified": bool(verified),
+            "p_summary": redact_for_external(summary) if summary is not None else None,
+            "p_metadata": redact_metadata_dict(metadata),
+            "p_existing_memory_reference_id": existing_memory_reference_id,
+        }
+        try:
+            res = client.rpc("complete_feedback_retention_job_atomic", rpc_params).execute()
+            data = res.data
+            if isinstance(data, list):
+                data = data[0] if data else None
+            if (
+                not isinstance(data, dict)
+                or not isinstance(data.get("job"), dict)
+                or data.get("feedback_retained") is not True
+            ):
+                raise AppError(
+                    409,
+                    "DATABASE_RECONCILIATION_FAILED",
+                    "Atomic retention RPC did not confirm feedback persistence.",
+                )
+            updated_job = self._retention_job_from_row(data["job"])
+            mem_ref_id = str(
+                data.get("memory_reference_id")
+                or updated_job.memory_reference_id
+                or hindsight_document_id
+            )
+            return updated_job, mem_ref_id
+        except AppError:
+            raise
+        except Exception as exc:
+            err_code, err_msg = self._extract_pg_error_info(exc)
+            lowered = err_msg.lower()
+            if "stale_worker_claim" in lowered or err_code == "40001":
+                raise AppError(
+                    409,
+                    "STALE_WORKER_CLAIM",
+                    "Retention job lease expired or was claimed by another worker.",
+                ) from None
+            if "missing_memory_reference" in lowered:
+                raise AppError(
+                    409,
+                    "DATABASE_RECONCILIATION_FAILED",
+                    "Referenced memory audit record no longer exists; retention was not finalized.",
+                ) from None
+            if "feedback_update_zero_rows" in lowered:
+                raise AppError(
+                    409,
+                    "DATABASE_RECONCILIATION_FAILED",
+                    "Feedback update affected zero rows during retention finalization.",
+                ) from None
+            if "retention_job_not_found" in lowered:
+                raise AppError(404, "NOT_FOUND", "Retention job not found.") from None
+            if err_code == "PGRST202" or "could not find the function" in lowered:
+                raise AppError(
+                    503,
+                    "DATABASE_MIGRATION_REQUIRED",
+                    (
+                        "Atomic retention completion requires database migration "
+                        "0004_atomic_feedback_retention_rpc.sql (complete_feedback_retention_job_atomic RPC)."
+                    ),
+                ) from None
+            log_audit_event(
+                "database.error",
+                operation="finalize_feedback_retention_job",
+                error_type=type(exc).__name__,
+                error=err_msg,
+            )
+            raise AppError(
+                503,
+                "DATABASE_ERROR",
+                "Failed to atomically complete feedback retention job.",
+            ) from None
+
     def fail_feedback_retention_job(
         self,
         *,
@@ -1111,8 +1371,10 @@ class SupabaseIncidentRepository:
         user_id: UUID,
         claim_token: str,
         error_message: str,
+        now: datetime | None = None,
     ) -> FeedbackRetentionJob:
         self._require_org_member(user_id, organization_id)
+        current_time = now or utc_now()
         try:
             res = (
                 self._get_client()
@@ -1123,7 +1385,7 @@ class SupabaseIncidentRepository:
                         "claim_token": None,
                         "lease_expires_at": None,
                         "last_error": redact_for_external(error_message)[:500],
-                        "updated_at": utc_now().isoformat(),
+                        "updated_at": current_time.isoformat(),
                     }
                 )
                 .eq("id", str(job_id))
@@ -1131,6 +1393,7 @@ class SupabaseIncidentRepository:
                 .eq("feedback_id", str(feedback_id))
                 .eq("status", RetentionJobStatus.CLAIMED.value)
                 .eq("claim_token", claim_token)
+                .gt("lease_expires_at", current_time.isoformat())
                 .execute()
             )
             if not res.data:
@@ -1173,6 +1436,25 @@ class SupabaseIncidentRepository:
             log_audit_event("database.error", operation="get_feedback_retention_job", error_type=type(exc).__name__, error=str(exc))
             raise AppError(503, "DATABASE_ERROR", "Failed to load feedback retention job.") from None
 
+    @staticmethod
+    def _fetch_all_rows(query_factory: Any, *, page_size: int = 1000, max_pages: int = 50) -> list[dict[str, Any]]:
+        """Paginate past PostgREST's default 1000-row response cap for exact org metrics."""
+        rows: list[dict[str, Any]] = []
+        for page in range(max_pages):
+            query = query_factory()
+            start = page * page_size
+            end = start + page_size - 1
+            if hasattr(query, "range"):
+                res = query.range(start, end).execute()
+            else:
+                res = query.execute()
+                return list(res.data or [])
+            batch = list(res.data or [])
+            rows.extend(batch)
+            if len(batch) < page_size:
+                break
+        return rows
+
     def get_metrics(
         self,
         organization_id: UUID,
@@ -1182,13 +1464,12 @@ class SupabaseIncidentRepository:
         self._require_org_member(user_id, organization_id)
         try:
             client = self._get_client()
-            inc_res = (
-                client.table("incidents")
+            org_str = str(organization_id)
+            incidents = self._fetch_all_rows(
+                lambda: client.table("incidents")
                 .select("status,reported_severity,classified_severity")
-                .eq("organization_id", str(organization_id))
-                .execute()
+                .eq("organization_id", org_str)
             )
-            incidents = inc_res.data or []
             resolved_count = sum(1 for row in incidents if row.get("status") == "resolved")
             counts = {"critical": 0, "high": 0, "medium": 0, "low": 0}
             for row in incidents:
@@ -1196,23 +1477,20 @@ class SupabaseIncidentRepository:
                 if sev in counts:
                     counts[sev] += 1
 
-            mem_res = (
-                client.table("memory_references")
+            mem_rows = self._fetch_all_rows(
+                lambda: client.table("memory_references")
                 .select("id")
-                .eq("organization_id", str(organization_id))
+                .eq("organization_id", org_str)
                 .eq("operation", "retain")
                 .eq("verified", True)
-                .execute()
             )
-            verified_retained = len(mem_res.data or [])
+            verified_retained = len(mem_rows)
 
-            fb_res = (
-                client.table("incident_feedback")
+            feedback_rows = self._fetch_all_rows(
+                lambda: client.table("incident_feedback")
                 .select("recommendation_helpful")
-                .eq("organization_id", str(organization_id))
-                .execute()
+                .eq("organization_id", org_str)
             )
-            feedback_rows = fb_res.data or []
             helpful_count = sum(
                 1 for row in feedback_rows if row.get("recommendation_helpful") is True
             )

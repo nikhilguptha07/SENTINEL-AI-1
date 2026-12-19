@@ -114,7 +114,7 @@ function MemoryGraphFallback2D({
       >
         {memoryEnabled
           ? recalledMemories.length > 0
-            ? `${recalledMemories.length} Verified Memory Node(s) Connected`
+            ? `${recalledMemories.length} Memory Node(s) Connected (${recalledMemories.filter((m) => m.verified).length} Verified)`
             : "Memory Enabled · 0 Prior Matches Found"
           : "Isolated Incident · Hindsight Bypassed"}
       </text>

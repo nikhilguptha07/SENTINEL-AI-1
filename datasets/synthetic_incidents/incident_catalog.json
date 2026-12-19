@@ -38,7 +38,7 @@
         "synthetic": true,
         "category": "database_connection_exhaustion",
         "region": "ap-south-1",
-        "release": "v2.12.0",
+        "version": "v2.12.0",
         "endpoint": "/api/payments/charge"
       },
       "analysis": {
@@ -103,7 +103,7 @@
         "synthetic": true,
         "category": "recurring_production_incident",
         "region": "ap-south-1",
-        "release": "v2.14.3",
+        "version": "v2.14.3",
         "endpoint": "/api/payments/capture"
       },
       "analysis": null,
@@ -127,7 +127,7 @@
         "synthetic": true,
         "category": "api_timeout",
         "region": "ap-south-1",
-        "release": "v4.3.1",
+        "version": "v4.3.1",
         "endpoint": "/api/orders/history"
       },
       "analysis": {
@@ -192,7 +192,7 @@
         "synthetic": true,
         "category": "memory_exhaustion",
         "region": "ap-south-1",
-        "release": "v1.9.4",
+        "version": "v1.9.4",
         "pod_memory_limit": "2048Mi"
       },
       "analysis": {
@@ -257,7 +257,7 @@
         "synthetic": true,
         "category": "authentication_failure",
         "region": "ap-south-1",
-        "release": "v3.1.0",
+        "version": "v3.1.0",
         "endpoint": "/api/v1/incidents"
       },
       "analysis": {
@@ -322,7 +322,7 @@
         "synthetic": true,
         "category": "recurring_production_incident",
         "region": "ap-south-1",
-        "release": "v3.1.2-rc1",
+        "version": "v3.1.2-rc1",
         "endpoint": "/api/v1/incidents"
       },
       "analysis": {
@@ -370,7 +370,7 @@
         "synthetic": true,
         "category": "deployment_regression",
         "region": "ap-south-1",
-        "release": "v2.18.0",
+        "version": "v2.18.0",
         "previous_release": "v2.17.4"
       },
       "analysis": {
@@ -435,7 +435,7 @@
         "synthetic": true,
         "category": "service_unavailability",
         "region": "ap-south-1",
-        "release": "v1.4.2",
+        "version": "v1.4.2",
         "endpoint": "/health/ready"
       },
       "analysis": {
@@ -500,7 +500,7 @@
         "synthetic": true,
         "category": "configuration_error",
         "region": "ap-south-1",
-        "release": "v2.0.5"
+        "version": "v2.0.5"
       },
       "analysis": {
         "analysis_id": "2c9d1140-6789-4c11-8e23-99a0b1c20009",

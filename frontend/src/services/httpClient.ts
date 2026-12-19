@@ -48,6 +48,15 @@ export function createSentinelHttpClient(
   });
 
   instance.interceptors.request.use((config) => {
+    if (!config.baseURL || !config.baseURL.trim()) {
+      return Promise.reject(
+        new SentinelApiError(
+          "VITE_API_BASE_URL is not configured for this build.",
+          0,
+          "CONFIG_ERROR",
+        ),
+      );
+    }
     const token = getAccessToken();
     const isPublicHealth = config.url === "/health";
     if (token && !isPublicHealth) {
@@ -75,17 +84,21 @@ export function createSentinelHttpClient(
           typeof error.response.data === "object" && error.response.data !== null
             ? error.response.data
             : null;
+        const headerRequestId =
+          typeof error.response.headers?.["x-request-id"] === "string"
+            ? error.response.headers["x-request-id"]
+            : undefined;
         return Promise.reject(
           new SentinelApiError(
             envelope?.error?.message ?? `Request failed with status ${error.response.status}`,
             error.response.status,
             envelope?.error?.code ?? "HTTP_ERROR",
             envelope?.error?.details,
-            envelope?.error?.request_id,
+            envelope?.error?.request_id ?? headerRequestId,
           ),
         );
       }
-      if (error.code === "ECONNABORTED") {
+      if (error.code === "ECONNABORTED" || error.code === "ETIMEDOUT") {
         return Promise.reject(
           new SentinelApiError(`Backend request timed out after ${timeoutMs}ms.`, 504, "TIMEOUT"),
         );

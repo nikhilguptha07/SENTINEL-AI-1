@@ -11,7 +11,7 @@ from uuid import UUID
 import httpx
 from fastapi import Depends, Header
 
-from backend.app.core.config import Settings, get_settings
+from backend.app.core.config import Settings, get_settings, is_placeholder_value
 from backend.app.core.errors import AppError
 
 _MAX_BEARER_TOKEN_LENGTH = 4096
@@ -42,7 +42,7 @@ class SupabaseAuthVerifier:
 
     def _validate_provider_config(self) -> tuple[str, str]:
         raw_url = (self._settings.supabase_url or "").strip()
-        if not raw_url or "your-project-ref" in raw_url:
+        if is_placeholder_value(raw_url, ("your-project-ref", "example.com")):
             raise AppError(
                 status_code=503,
                 code="AUTH_NOT_CONFIGURED",
@@ -56,8 +56,8 @@ class SupabaseAuthVerifier:
                 code="AUTH_NOT_CONFIGURED",
                 message="Authentication provider URL is invalid.",
             )
-        is_local = parsed.hostname in ("localhost", "127.0.0.1")
-        if self._settings.app_env in ("staging", "production") and parsed.scheme != "https":
+        is_local = parsed.hostname in ("localhost", "127.0.0.1", "::1")
+        if self._settings.is_production_like and parsed.scheme != "https":
             raise AppError(
                 status_code=503,
                 code="AUTH_NOT_CONFIGURED",
@@ -71,7 +71,7 @@ class SupabaseAuthVerifier:
             )
 
         anon_key = (self._settings.supabase_anon_key or "").strip()
-        if not anon_key or "your_supabase_anon_key" in anon_key.lower():
+        if is_placeholder_value(anon_key, ("your_supabase_anon_key",)):
             raise AppError(
                 status_code=503,
                 code="AUTH_NOT_CONFIGURED",

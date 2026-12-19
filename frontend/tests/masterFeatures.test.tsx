@@ -1,11 +1,8 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../src/App";
-import { AppProviders } from "../src/app/providers";
-import { SIMULATION_SCENARIOS, SimulationLabPage } from "../src/features/simulation-lab";
-import { AuthPage } from "../src/pages/AuthPage";
-import { ResponseCenterPage } from "../src/pages/ResponseCenterPage";
+import { SIMULATION_SCENARIOS } from "../src/features/simulation-lab";
 import { useAudioStore } from "../src/stores/useAudioStore";
 import { useMotionStore } from "../src/stores/useMotionStore";
 import { STORY_TIMELINE_SPEC } from "../src/themes/motion";
@@ -29,44 +26,62 @@ describe("SENTINEL AI Master Frontend Features & Safeguards", () => {
     expect(html).not.toContain("DEVELOPMENT-ONLY VISUAL REVIEW SURFACE");
   });
 
-  it("protects unauthenticated console routes and renders Auth, Response Center, and Simulation Lab cleanly", () => {
-    // Unauthenticated access to protected console routes must not expose AppShell
-    const unauthShellHtml = renderToStaticMarkup(<App initialPath="/simulations" />);
-    expect(unauthShellHtml).toBe("");
+  it("protects unauthenticated console routes and renders Auth, Response Center, and Simulation Lab cleanly", async () => {
+    vi.stubEnv("VITE_SUPABASE_URL", "");
+    vi.stubEnv("VITE_SUPABASE_ANON_KEY", "");
+    vi.stubEnv("VITE_ENABLE_MOCK_FALLBACK", "false");
+    vi.resetModules();
+    try {
+      const { default: IsolatedApp } = await import("../src/App");
+      const { AppProviders: IsolatedAppProviders } = await import("../src/app/providers");
+      const { AuthPage: IsolatedAuthPage } = await import("../src/pages/AuthPage");
+      const { ResponseCenterPage: IsolatedResponseCenterPage } = await import(
+        "../src/pages/ResponseCenterPage"
+      );
+      const { SimulationLabPage: IsolatedSimulationLabPage } = await import(
+        "../src/features/simulation-lab"
+      );
 
-    const authHtml = renderToStaticMarkup(
-      <MemoryRouter>
-        <AppProviders>
-          <AuthPage />
-        </AppProviders>
-      </MemoryRouter>,
-    );
-    expect(authHtml).toContain("SENTINEL Secure Gateway");
-    expect(authHtml).toContain("Operator Identity Verification");
+      // Unauthenticated access to protected console routes must not expose AppShell
+      const unauthShellHtml = renderToStaticMarkup(<IsolatedApp initialPath="/simulations" />);
+      expect(unauthShellHtml).toBe("");
 
-    const responseHtml = renderToStaticMarkup(
-      <MemoryRouter>
-        <AppProviders>
-          <ResponseCenterPage />
-        </AppProviders>
-      </MemoryRouter>,
-    );
-    expect(responseHtml).toContain("Controlled Hybrid Incident Response");
+      const authHtml = renderToStaticMarkup(
+        <MemoryRouter>
+          <IsolatedAppProviders>
+            <IsolatedAuthPage />
+          </IsolatedAppProviders>
+        </MemoryRouter>,
+      );
+      expect(authHtml).toContain("SENTINEL Secure Gateway");
+      expect(authHtml).toContain("Operator Identity Verification");
 
-    const simHtml = renderToStaticMarkup(
-      <MemoryRouter>
-        <AppProviders>
-          <SimulationLabPage />
-        </AppProviders>
-      </MemoryRouter>,
-    );
-    expect(simHtml).toContain("Isolated Synthetic Cybersecurity Simulation Sandbox");
-    expect(simHtml).toContain("Phishing");
-    expect(simHtml).toContain("Brute Force");
-    expect(simHtml).toContain("Malware");
-    expect(simHtml).toContain("Account Compromise");
-    expect(simHtml).toContain("Data Breach");
-    expect(simHtml).toContain("DDoS");
+      const responseHtml = renderToStaticMarkup(
+        <MemoryRouter>
+          <IsolatedAppProviders>
+            <IsolatedResponseCenterPage />
+          </IsolatedAppProviders>
+        </MemoryRouter>,
+      );
+      expect(responseHtml).toContain("Controlled Hybrid Incident Response");
+
+      const simHtml = renderToStaticMarkup(
+        <MemoryRouter>
+          <IsolatedAppProviders>
+            <IsolatedSimulationLabPage />
+          </IsolatedAppProviders>
+        </MemoryRouter>,
+      );
+      expect(simHtml).toContain("Isolated Synthetic Cybersecurity Simulation Sandbox");
+      expect(simHtml).toContain("Phishing");
+      expect(simHtml).toContain("Brute Force");
+      expect(simHtml).toContain("Malware");
+      expect(simHtml).toContain("Account Compromise");
+      expect(simHtml).toContain("Data Breach");
+      expect(simHtml).toContain("DDoS");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("defines all six distinct simulation scenarios with isolated approval labels", () => {

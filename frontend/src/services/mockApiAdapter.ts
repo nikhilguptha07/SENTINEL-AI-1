@@ -1,4 +1,4 @@
-import type { ListIncidentsParams, SentinelApiClient } from "@/services/apiClient";
+import type { CreateIncidentOptions, ListIncidentsParams, SentinelApiClient } from "@/services/apiClient";
 import { SentinelApiError } from "@/services/apiClient";
 import type {
   AnalyzeIncidentRequest,
@@ -41,6 +41,19 @@ interface RetainedMemoryEntry {
   keywords: string[];
 }
 
+function canonicalFingerprint(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalFingerprint).join(",")}]`;
+  }
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => a.localeCompare(b));
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalFingerprint(v)}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
 function makeUuidLike(prefix: string, seq: number): string {
   const hex = seq.toString(16).padStart(4, "0");
   return `${prefix}-${hex}-4b64-9a41-61f49a7f${hex}`;
@@ -51,6 +64,7 @@ export class MockSentinelApiClient implements SentinelApiClient {
   private analyses: Map<string, IncidentAnalysisResponse[]> = new Map();
   private feedbackByIncident: Map<string, FeedbackRecord[]> = new Map();
   private memoryReferencesByIncident: Map<string, MemoryReferenceItem[]> = new Map();
+  private readonly idempotencyKeys = new Map<string, { fingerprint: string; incident: Incident }>();
   private retainedMemories: RetainedMemoryEntry[] = [];
   private sequence = 100;
 
@@ -64,6 +78,7 @@ export class MockSentinelApiClient implements SentinelApiClient {
     this.feedbackByIncident.clear();
     this.memoryReferencesByIncident.clear();
     this.retainedMemories = [];
+    this.idempotencyKeys.clear();
     this.sequence = 100;
     this.seedDemoState();
   }
@@ -85,7 +100,7 @@ export class MockSentinelApiClient implements SentinelApiClient {
       status: "resolved",
       metadata: {
         region: "ap-south-1",
-        release: "v2.12.0",
+        version: "v2.12.0",
         endpoint: "/api/payments/charge",
       },
       created_at: "2026-12-10T10:15:00Z",
@@ -108,7 +123,7 @@ export class MockSentinelApiClient implements SentinelApiClient {
       status: "open",
       metadata: {
         region: "ap-south-1",
-        release: "v2.14.3",
+        version: "v2.14.3",
         endpoint: "/api/payments/capture",
       },
       created_at: "2026-12-16T05:22:00Z",
@@ -128,7 +143,7 @@ export class MockSentinelApiClient implements SentinelApiClient {
       reported_severity: "medium",
       classified_severity: "medium",
       status: "resolved",
-      metadata: { region: "ap-south-1", release: "v1.9.4", endpoint: "/oauth/verify" },
+      metadata: { region: "ap-south-1", version: "v1.9.4", endpoint: "/oauth/verify" },
       created_at: "2026-12-14T08:41:00Z",
       updated_at: "2026-12-14T09:12:00Z",
     };
@@ -146,7 +161,7 @@ export class MockSentinelApiClient implements SentinelApiClient {
       reported_severity: "low",
       classified_severity: "medium",
       status: "investigating",
-      metadata: { region: "ap-south-1", release: "v3.1.0", endpoint: "redis-cluster-02" },
+      metadata: { region: "ap-south-1", version: "v3.1.0", endpoint: "redis-cluster-02" },
       created_at: "2026-12-15T14:12:00Z",
       updated_at: "2026-12-15T14:30:00Z",
     };
@@ -168,6 +183,7 @@ export class MockSentinelApiClient implements SentinelApiClient {
       recommendation_helpful: true,
       engineer_notes: "Verified under load test; zero 503 responses after deploying fix v2.12.1.",
       retain_in_memory: true,
+      retained_in_memory: true,
       memory_retained: true,
       memory_reference_id: "mem_sim_101",
       created_at: "2026-12-10T11:15:00Z",
@@ -183,6 +199,7 @@ export class MockSentinelApiClient implements SentinelApiClient {
       recommendation_helpful: true,
       engineer_notes: "Deployed v1.9.5; p99 dropped below 45ms.",
       retain_in_memory: true,
+      retained_in_memory: true,
       memory_retained: true,
       memory_reference_id: "mem_sim_102",
       created_at: "2026-12-14T09:12:00Z",
@@ -232,8 +249,8 @@ export class MockSentinelApiClient implements SentinelApiClient {
         created_at: "2026-12-10T11:15:00Z",
         incident_id: INCIDENT_A_ID,
         service_name: "payment-service",
-        confirmed_root_cause: feedbackA.confirmed_root_cause,
-        successful_fix: feedbackA.successful_fix,
+        confirmed_root_cause: feedbackA.confirmed_root_cause ?? undefined,
+        successful_fix: feedbackA.successful_fix ?? undefined,
         failed_fixes: feedbackA.failed_fixes,
       },
     ]);
@@ -248,8 +265,8 @@ export class MockSentinelApiClient implements SentinelApiClient {
         created_at: "2026-12-14T09:12:00Z",
         incident_id: incidentAuth.incident_id,
         service_name: "auth-gateway",
-        confirmed_root_cause: feedbackAuth.confirmed_root_cause,
-        successful_fix: feedbackAuth.successful_fix,
+        confirmed_root_cause: feedbackAuth.confirmed_root_cause ?? undefined,
+        successful_fix: feedbackAuth.successful_fix ?? undefined,
         failed_fixes: feedbackAuth.failed_fixes,
       },
     ]);
@@ -381,7 +398,7 @@ export class MockSentinelApiClient implements SentinelApiClient {
       type: "hindsight_recall",
       reference_id: mem.memory_id,
       excerpt: `${mem.summary}${mem.failed_fixes?.length ? ` | Failed fix warning: ${mem.failed_fixes[0]}` : ""}`,
-      timestamp: mem.recorded_at,
+      timestamp: mem.recorded_at ?? now,
     }));
 
     if (includeReflect && recalled.length > 0) {
@@ -400,7 +417,7 @@ export class MockSentinelApiClient implements SentinelApiClient {
     return {
       analysis_id: makeUuidLike("2c9d1140", this.sequence),
       incident_id: incident.incident_id,
-      severity: hasHistory ? "critical" : incident.reported_severity,
+      severity: hasHistory ? "critical" : (incident.reported_severity ?? "medium"),
       summary: hasHistory
         ? `Memory-informed diagnosis for ${incident.service_name}: symptoms strongly align with verified past incident ${topMatch.incident_id.slice(0, 8)} (${topMatch.confirmed_root_cause}).`
         : `No prior retained memories matched ${incident.service_name}; returning unverified baseline hypotheses.`,
@@ -504,7 +521,7 @@ export class MockSentinelApiClient implements SentinelApiClient {
         title: item.title,
         service_name: item.service_name,
         environment: item.environment,
-        severity: item.classified_severity ?? item.reported_severity,
+        severity: item.classified_severity ?? item.reported_severity ?? "medium",
         status: item.status,
         created_at: item.created_at,
         updated_at: item.updated_at,
@@ -528,7 +545,47 @@ export class MockSentinelApiClient implements SentinelApiClient {
     };
   }
 
-  async createIncident(payload: CreateIncidentRequest): Promise<Incident> {
+  async createIncident(
+    payload: CreateIncidentRequest,
+    options: CreateIncidentOptions = {},
+  ): Promise<Incident> {
+    if (options.idempotencyKey) {
+      const scopedKey = `${payload.organization_id || DEMO_ORG_ID}::${options.idempotencyKey}`;
+      const fingerprint = canonicalFingerprint(payload);
+      const existing = this.idempotencyKeys.get(scopedKey);
+      if (existing) {
+        if (existing.fingerprint !== fingerprint) {
+          throw new SentinelApiError(
+            "Idempotency-Key was already used with a different request payload.",
+            409,
+            "IDEMPOTENCY_CONFLICT",
+          );
+        }
+        return existing.incident;
+      }
+      this.sequence += 1;
+      const now = new Date().toISOString();
+      const severity = payload.reported_severity ?? "medium";
+      const created: Incident = {
+        incident_id: makeUuidLike("8a1c6f42", this.sequence),
+        organization_id: payload.organization_id || DEMO_ORG_ID,
+        created_by: DEMO_USER_ID,
+        title: payload.title,
+        service_name: payload.service_name,
+        environment: payload.environment,
+        description: payload.description,
+        error_logs: payload.error_logs,
+        reported_severity: severity,
+        classified_severity: severity,
+        status: "open",
+        metadata: payload.metadata ?? {},
+        created_at: now,
+        updated_at: now,
+      };
+      this.incidents = [created, ...this.incidents];
+      this.idempotencyKeys.set(scopedKey, { fingerprint, incident: created });
+      return created;
+    }
     this.sequence += 1;
     const now = new Date().toISOString();
     const severity = payload.reported_severity ?? "medium";
@@ -589,10 +646,15 @@ export class MockSentinelApiClient implements SentinelApiClient {
     const feedbackId = makeUuidLike("99887766", this.sequence);
     const memoryRefId = payload.retain_in_memory ? `mem_sim_${this.sequence}` : null;
 
+    const verifiedResolution =
+      payload.outcome === "resolved" &&
+      Boolean(payload.confirmed_root_cause?.trim() || payload.successful_fix?.trim());
+
     const record: FeedbackRecord = {
       ...payload,
       feedback_id: feedbackId,
       incident_id: incidentId,
+      retained_in_memory: payload.retain_in_memory,
       memory_retained: payload.retain_in_memory,
       memory_reference_id: memoryRefId,
       created_at: now,
@@ -601,7 +663,7 @@ export class MockSentinelApiClient implements SentinelApiClient {
     const existingFeedback = this.feedbackByIncident.get(incidentId) ?? [];
     this.feedbackByIncident.set(incidentId, [record, ...existingFeedback]);
 
-    if (payload.outcome === "resolved") {
+    if (verifiedResolution) {
       incident.status = "resolved";
     }
     incident.updated_at = now;
@@ -620,12 +682,12 @@ export class MockSentinelApiClient implements SentinelApiClient {
           payload.successful_fix ||
           payload.confirmed_root_cause ||
           payload.engineer_notes ||
-          `Verified ${payload.outcome} resolution for ${incident.service_name}`,
+          `Observation (${payload.outcome}) for ${incident.service_name}`,
         outcome: payload.outcome,
         confirmed_root_cause: payload.confirmed_root_cause ?? "",
         successful_fix: payload.successful_fix ?? "",
         failed_fixes: payload.failed_fixes,
-        verified: true,
+        verified: verifiedResolution,
         recorded_at: now,
         keywords: Array.from(new Set(tokens)),
       });
@@ -635,8 +697,12 @@ export class MockSentinelApiClient implements SentinelApiClient {
         memory_reference_id: makeUuidLike("44445555", this.sequence),
         operation: "retain",
         hindsight_document_id: memoryRefId,
-        verified: true,
-        summary: payload.successful_fix ?? payload.confirmed_root_cause ?? "Engineer feedback retained",
+        verified: verifiedResolution,
+        summary:
+          payload.successful_fix ??
+          payload.confirmed_root_cause ??
+          payload.engineer_notes ??
+          "Engineer feedback observation retained",
         created_at: now,
         incident_id: incidentId,
         service_name: incident.service_name,
@@ -660,15 +726,50 @@ export class MockSentinelApiClient implements SentinelApiClient {
     };
   }
 
-  async getIncidentMemories(incidentId: string): Promise<IncidentMemoriesResponse> {
+  async getIncidentMemories(
+    incidentId: string,
+    refresh = false,
+  ): Promise<IncidentMemoriesResponse> {
     const incident = this.incidents.find((item) => item.incident_id === incidentId);
     if (!incident) {
       throw new SentinelApiError(`Incident ${incidentId} not found`, 404, "NOT_FOUND");
     }
+    const items = this.memoryReferencesByIncident.get(incidentId) ?? [];
+    if (!refresh) {
+      return {
+        incident_id: incidentId,
+        bank_id: `sentinel-org-${incident.organization_id}`,
+        items,
+      };
+    }
+    const matches = this.matchMemories(incident, 5);
+    const liveRecall: RecalledMemory[] = matches.map((entry, idx) => ({
+      memory_id: entry.memory_id,
+      incident_ref: entry.incident_id,
+      service_name: entry.service_name,
+      summary: entry.summary,
+      outcome: entry.outcome,
+      relevance_score: Number(Math.max(0.76, 0.93 - idx * 0.06).toFixed(2)),
+      verified: entry.verified,
+      recorded_at: entry.recorded_at,
+      confirmed_root_cause: entry.confirmed_root_cause,
+      successful_fix: entry.successful_fix,
+      failed_fixes: entry.failed_fixes,
+    }));
+    const liveReflect = matches.length
+      ? `[MOCK ADAPTER] Across ${matches.length} prior record(s) for ${incident.service_name}: review "${matches[0].confirmed_root_cause || matches[0].summary}"${matches[0].failed_fixes.length ? ` and avoid "${matches[0].failed_fixes[0]}"` : ""}.`
+      : null;
     return {
       incident_id: incidentId,
       bank_id: `sentinel-org-${incident.organization_id}`,
-      items: this.memoryReferencesByIncident.get(incidentId) ?? [],
+      items,
+      live_recall: liveRecall,
+      live_reflect: liveReflect,
+      live_recall_status: "success",
+      live_reflect_status: "success",
+      warnings: [
+        "[MOCK ADAPTER] Simulated recall/reflect trace from local browser demo state.",
+      ],
     };
   }
 
@@ -681,7 +782,13 @@ export class MockSentinelApiClient implements SentinelApiClient {
     const withoutMemory = this.buildAnalysis(incident, false, false);
     const withMemory = this.buildAnalysis(incident, true, payload.include_reflect);
 
-    const linkedIds = Array.from(new Set(withMemory.recalled_memories.map((m) => m.incident_ref)));
+    const linkedIds = Array.from(
+      new Set(
+        withMemory.recalled_memories
+          .map((m) => m.incident_ref)
+          .filter((id): id is string => Boolean(id)),
+      ),
+    );
     const linkedFeedback = linkedIds.flatMap((id) => this.feedbackByIncident.get(id) ?? []);
 
     return {
@@ -708,7 +815,7 @@ export class MockSentinelApiClient implements SentinelApiClient {
       low: 0,
     };
     for (const item of this.incidents) {
-      const sev = item.classified_severity ?? item.reported_severity;
+      const sev = item.classified_severity ?? item.reported_severity ?? "medium";
       severityBreakdown[sev] += 1;
     }
 

@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { FilePlus2, Sparkles, Wand2 } from "lucide-react";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -21,11 +21,13 @@ export function SubmitIncidentPage() {
   const [description, setDescription] = useState("");
   const [errorLogs, setErrorLogs] = useState("");
   const [region, setRegion] = useState("ap-south-1");
-  const [release, setRelease] = useState("v2.14.3");
+  const [version, setVersion] = useState("v2.14.3");
   const [endpoint, setEndpoint] = useState("/api/payments/charge");
   const [autoAnalyze, setAutoAnalyze] = useState(true);
   const [useMemory, setUseMemory] = useState(true);
   const [validationError, setValidationError] = useState<string | null>(null);
+  const submittingRef = useRef(false);
+  const idempotencyKeyRef = useRef<{ fingerprint: string; key: string } | null>(null);
 
   const loadSyntheticDemo = () => {
     setValidationError(null);
@@ -40,12 +42,13 @@ export function SubmitIncidentPage() {
       "2026-12-16T05:21:10Z ERROR [payment-api-2] HikariPool-1 - Connection is not available, request timed out after 30000ms.\n2026-12-16T05:21:11Z ERROR [payment-api-2] Upstream checkout handler aborted with HTTP 503 (waiting_threads=38)",
     );
     setRegion("ap-south-1");
-    setRelease("v2.14.3");
+    setVersion("v2.14.3");
     setEndpoint("/api/payments/capture");
   };
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
+    if (submittingRef.current || actionLoading) return;
     setValidationError(null);
 
     if (title.trim().length < 3 || title.trim().length > 200) {
@@ -56,16 +59,16 @@ export function SubmitIncidentPage() {
       setValidationError("Service name is required (1-100 characters).");
       return;
     }
-    if (description.trim().length < 10) {
-      setValidationError("Description must be at least 10 characters.");
+    if (description.trim().length < 10 || description.trim().length > 5000) {
+      setValidationError("Description must be between 10 and 5000 characters.");
       return;
     }
-    if (errorLogs.trim().length < 1) {
-      setValidationError("Error logs are required so Groq and Hindsight can extract context.");
+    if (errorLogs.trim().length < 1 || errorLogs.trim().length > 20000) {
+      setValidationError("Error logs must be between 1 and 20000 characters.");
       return;
     }
 
-    const created = await createIncident({
+    const requestPayload = {
       title: title.trim(),
       service_name: serviceName.trim(),
       environment,
@@ -74,22 +77,40 @@ export function SubmitIncidentPage() {
       error_logs: errorLogs.trim(),
       metadata: {
         region: region.trim() || "unknown",
-        release: release.trim() || "unknown",
+        version: version.trim() || "unknown",
         endpoint: endpoint.trim() || "unknown",
       },
-    });
-
-    if (!created) return;
-
-    if (autoAnalyze) {
-      await runAnalysis(
-        created.incident_id,
-        buildAnalyzeIncidentPayload({
-          memoryEnabled: useMemory,
-        }),
-      );
+    };
+    const fingerprint = JSON.stringify(requestPayload);
+    if (!idempotencyKeyRef.current || idempotencyKeyRef.current.fingerprint !== fingerprint) {
+      const generatedKey =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? `inc-${crypto.randomUUID()}`
+          : `inc-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      idempotencyKeyRef.current = { fingerprint, key: generatedKey };
     }
-    setActivePage("analysis");
+
+    submittingRef.current = true;
+    try {
+      const created = await createIncident(requestPayload, {
+        idempotencyKey: idempotencyKeyRef.current.key,
+      });
+
+      if (!created) return;
+      idempotencyKeyRef.current = null;
+
+      if (autoAnalyze) {
+        await runAnalysis(
+          created.incident_id,
+          buildAnalyzeIncidentPayload({
+            memoryEnabled: useMemory,
+          }),
+        );
+      }
+      setActivePage("analysis");
+    } finally {
+      submittingRef.current = false;
+    }
   };
 
   return (
@@ -219,13 +240,13 @@ export function SubmitIncidentPage() {
                 />
               </div>
               <div className="space-y-1.5">
-                <label htmlFor="meta-release" className="text-xs font-medium text-secondary">
-                  Release Version
+                <label htmlFor="meta-version" className="text-xs font-medium text-secondary">
+                  Service Version
                 </label>
                 <Input
-                  id="meta-release"
-                  value={release}
-                  onChange={(e) => setRelease(e.target.value)}
+                  id="meta-version"
+                  value={version}
+                  onChange={(e) => setVersion(e.target.value)}
                 />
               </div>
               <div className="space-y-1.5">

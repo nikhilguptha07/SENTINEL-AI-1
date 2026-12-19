@@ -28,7 +28,10 @@ export function shortId(id: string | null | undefined, length = 8): string {
 }
 
 /** Safely format confidence floats (0..1) into integer percentages. */
-export function formatConfidence(confidence: number): string {
+export function formatConfidence(confidence: number | null | undefined): string {
+  if (typeof confidence !== "number" || !Number.isFinite(confidence)) {
+    return "—";
+  }
   const clamped = Math.max(0, Math.min(1, confidence));
   return `${Math.round(clamped * 100)}%`;
 }

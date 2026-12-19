@@ -53,6 +53,7 @@ class InMemoryIncidentRepository:
         self._retention_jobs_by_id: dict[UUID, FeedbackRetentionJob] = {}
         self._retention_job_by_key: dict[tuple[UUID, str], UUID] = {}
         self._retention_job_by_feedback: dict[UUID, UUID] = {}
+        self._incident_idempotency: dict[tuple[UUID, str], tuple[str, UUID, datetime]] = {}
 
     def add_membership(
         self,
@@ -127,6 +128,64 @@ class InMemoryIncidentRepository:
         with self._lock:
             self._incidents[incident.incident_id] = incident
         return incident
+
+    def create_incident_idempotent(
+        self,
+        user_id: UUID,
+        payload: IncidentCreateRequest,
+        *,
+        idempotency_key: str,
+        request_fingerprint: str,
+        ttl_seconds: int = 86400,
+        now: datetime | None = None,
+    ) -> tuple[IncidentResponse, bool]:
+        self._require_org_member(user_id, payload.organization_id)
+        current_time = now or utc_now()
+        safe_payload = sanitize_incident_create_request(payload)
+        key = (safe_payload.organization_id, idempotency_key)
+        with self._lock:
+            existing = self._incident_idempotency.get(key)
+            if existing is not None:
+                stored_fp, existing_inc_id, expires_at = existing
+                if expires_at > current_time:
+                    if stored_fp != request_fingerprint:
+                        raise AppError(
+                            status_code=409,
+                            code="IDEMPOTENCY_CONFLICT",
+                            message=(
+                                "Idempotency-Key was already used with a different request payload "
+                                "for this organization."
+                            ),
+                        )
+                    existing_inc = self._incidents.get(existing_inc_id)
+                    if existing_inc is not None:
+                        return existing_inc, True
+                # Expired or orphaned entry: replace atomically under lock.
+                self._incident_idempotency.pop(key, None)
+
+            incident = IncidentResponse(
+                incident_id=uuid4(),
+                organization_id=safe_payload.organization_id,
+                created_by=user_id,
+                title=safe_payload.title,
+                service_name=safe_payload.service_name,
+                environment=safe_payload.environment,
+                description=safe_payload.description,
+                error_logs=safe_payload.error_logs,
+                reported_severity=safe_payload.reported_severity,
+                classified_severity=None,
+                status=IncidentStatus.OPEN,
+                metadata=dict(safe_payload.metadata),
+                created_at=current_time,
+                updated_at=current_time,
+            )
+            self._incidents[incident.incident_id] = incident
+            self._incident_idempotency[key] = (
+                request_fingerprint,
+                incident.incident_id,
+                current_time + timedelta(seconds=max(ttl_seconds, 60)),
+            )
+            return incident, False
 
     def get_incident(
         self,
@@ -599,6 +658,142 @@ class InMemoryIncidentRepository:
             self._retention_jobs_by_id[job_id] = updated
             return updated
 
+    def finalize_feedback_retention_job(
+        self,
+        *,
+        job_id: UUID,
+        organization_id: UUID,
+        incident_id: UUID,
+        feedback_id: UUID,
+        user_id: UUID,
+        claim_token: str,
+        bank_id: str,
+        hindsight_document_id: str,
+        verified: bool,
+        summary: str | None,
+        metadata: dict[str, Any] | None = None,
+        existing_memory_reference_id: str | None = None,
+        now: datetime | None = None,
+    ) -> tuple[FeedbackRetentionJob, str]:
+        self._require_org_member(user_id, organization_id)
+        current_time = now or utc_now()
+        with self._lock:
+            job = self._retention_jobs_by_id.get(job_id)
+            if (
+                job is None
+                or job.organization_id != organization_id
+                or job.feedback_id != feedback_id
+            ):
+                raise AppError(404, "NOT_FOUND", "Retention job not found.")
+            if (
+                job.incident_id != incident_id
+                or job.status != RetentionJobStatus.CLAIMED.value
+                or job.claim_token != claim_token
+                or job.lease_expires_at is None
+                or job.lease_expires_at <= current_time
+            ):
+                raise AppError(
+                    409,
+                    "STALE_WORKER_CLAIM",
+                    "Retention job lease expired or was claimed by another worker.",
+                )
+
+            existing_fb = self._feedback_by_id.get(feedback_id)
+            if existing_fb is None or self._feedback_orgs.get(feedback_id) != organization_id:
+                raise AppError(
+                    409,
+                    "DATABASE_RECONCILIATION_FAILED",
+                    "Feedback update affected zero rows during retention finalization.",
+                )
+
+            existing_ref = next(
+                (
+                    ref
+                    for ref in reversed(self._memory_refs_by_incident.get(incident_id, []))
+                    if ref.feedback_id == feedback_id
+                    and getattr(ref.operation, "value", ref.operation)
+                    == MemoryOperation.RETAIN.value
+                ),
+                None,
+            )
+            created_ref: MemoryReferenceItem | None = None
+            if existing_ref is None:
+                if existing_memory_reference_id is not None:
+                    raise AppError(
+                        409,
+                        "DATABASE_RECONCILIATION_FAILED",
+                        "Referenced memory audit record no longer exists; retention was not finalized.",
+                    )
+                created_ref = self.save_memory_reference(
+                    organization_id=organization_id,
+                    incident_id=incident_id,
+                    feedback_id=feedback_id,
+                    bank_id=bank_id,
+                    operation=MemoryOperation.RETAIN.value,
+                    hindsight_document_id=hindsight_document_id,
+                    verified=verified,
+                    summary=summary,
+                    user_id=user_id,
+                    metadata=metadata,
+                )
+            elif existing_memory_reference_id is not None and existing_memory_reference_id not in (
+                existing_ref.hindsight_document_id,
+                str(existing_ref.memory_reference_id),
+            ):
+                raise AppError(
+                    409,
+                    "DATABASE_RECONCILIATION_FAILED",
+                    "Referenced memory audit record does not match persisted feedback reference.",
+                )
+
+            resolved_mem_ref_id = (
+                existing_memory_reference_id
+                or (
+                    (existing_ref.hindsight_document_id or str(existing_ref.memory_reference_id))
+                    if existing_ref is not None
+                    else None
+                )
+                or hindsight_document_id
+                or (str(created_ref.memory_reference_id) if created_ref is not None else "")
+            )
+
+            updated_fb = self.mark_feedback_memory_retained(
+                feedback_id,
+                organization_id=organization_id,
+                user_id=user_id,
+            )
+            if updated_fb is None:
+                if created_ref is not None:
+                    self._memory_refs_by_incident[incident_id] = [
+                        ref
+                        for ref in self._memory_refs_by_incident.get(incident_id, [])
+                        if ref.memory_reference_id != created_ref.memory_reference_id
+                    ]
+                    self._memory_refs_by_org[organization_id] = [
+                        ref
+                        for ref in self._memory_refs_by_org.get(organization_id, [])
+                        if ref.memory_reference_id != created_ref.memory_reference_id
+                    ]
+                raise AppError(
+                    409,
+                    "DATABASE_RECONCILIATION_FAILED",
+                    "Feedback update affected zero rows during retention finalization.",
+                )
+
+            updated_job = job.model_copy(
+                update={
+                    "status": RetentionJobStatus.COMPLETED.value,
+                    "claim_token": None,
+                    "lease_expires_at": None,
+                    "hindsight_document_id": hindsight_document_id,
+                    "memory_reference_id": resolved_mem_ref_id,
+                    "last_error": None,
+                    "updated_at": current_time,
+                }
+            )
+            self._retention_jobs_by_id[job_id] = updated_job
+            return updated_job, resolved_mem_ref_id
+
     def fail_feedback_retention_job(
         self,
         *,
@@ -608,8 +803,10 @@ class InMemoryIncidentRepository:
         user_id: UUID,
         claim_token: str,
         error_message: str,
+        now: datetime | None = None,
     ) -> FeedbackRetentionJob:
         self._require_org_member(user_id, organization_id)
+        current_time = now or utc_now()
         with self._lock:
             job = self._retention_jobs_by_id.get(job_id)
             if (
@@ -618,7 +815,12 @@ class InMemoryIncidentRepository:
                 or job.feedback_id != feedback_id
             ):
                 raise AppError(404, "NOT_FOUND", "Retention job not found.")
-            if job.status != RetentionJobStatus.CLAIMED.value or job.claim_token != claim_token:
+            if (
+                job.status != RetentionJobStatus.CLAIMED.value
+                or job.claim_token != claim_token
+                or job.lease_expires_at is None
+                or job.lease_expires_at <= current_time
+            ):
                 raise AppError(
                     409,
                     "STALE_WORKER_CLAIM",
@@ -630,7 +832,7 @@ class InMemoryIncidentRepository:
                     "claim_token": None,
                     "lease_expires_at": None,
                     "last_error": redact_for_external(error_message)[:500],
-                    "updated_at": utc_now(),
+                    "updated_at": current_time,
                 }
             )
             self._retention_jobs_by_id[job_id] = updated

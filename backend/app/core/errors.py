@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 from uuid import uuid4
 
@@ -13,6 +14,8 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 from starlette.responses import Response
 
 from backend.app.core.sanitization import redact_for_external, redact_metadata_dict
+
+_SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
 def generate_request_id() -> str:
@@ -38,7 +41,11 @@ class RequestIDMiddleware(BaseHTTPMiddleware):
         call_next: RequestResponseEndpoint,
     ) -> Response:
         incoming_id = request.headers.get("X-Request-ID", "").strip()
-        request_id = incoming_id[:64] if incoming_id else generate_request_id()
+        request_id = (
+            incoming_id
+            if incoming_id and _SAFE_REQUEST_ID_RE.fullmatch(incoming_id)
+            else generate_request_id()
+        )
         request.state.request_id = request_id
         response = await call_next(request)
         response.headers["X-Request-ID"] = request_id

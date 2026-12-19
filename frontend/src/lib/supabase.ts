@@ -6,6 +6,7 @@ const DEMO_SESSION_STORAGE_KEY = "sentinel.dev_demo_session.v1";
 
 export interface AuthEnvFlags {
   PROD?: boolean;
+  VITE_API_BASE_URL?: string;
   VITE_ENABLE_MOCK_FALLBACK?: string;
   VITE_ENABLE_DEMO_AUTH?: string;
   VITE_SUPABASE_URL?: string;
@@ -16,11 +17,22 @@ function getRuntimeEnv(override?: AuthEnvFlags): AuthEnvFlags {
   if (override) return override;
   return {
     PROD: import.meta.env.PROD,
+    VITE_API_BASE_URL: import.meta.env.VITE_API_BASE_URL,
     VITE_ENABLE_MOCK_FALLBACK: import.meta.env.VITE_ENABLE_MOCK_FALLBACK,
     VITE_ENABLE_DEMO_AUTH: import.meta.env.VITE_ENABLE_DEMO_AUTH,
     VITE_SUPABASE_URL: SUPABASE_URL,
     VITE_SUPABASE_ANON_KEY: SUPABASE_ANON_KEY,
   };
+}
+
+/**
+ * Resolve the backend API base URL without falling back to localhost in production builds.
+ */
+export function resolveApiBaseUrl(envOverride?: AuthEnvFlags): string {
+  const env = getRuntimeEnv(envOverride);
+  const configured = (env.VITE_API_BASE_URL ?? "").trim().replace(/\/+$/, "");
+  if (configured) return configured;
+  return env.PROD ? "" : "http://localhost:8000";
 }
 
 /** Check whether public Supabase configuration contains real project credentials. */
@@ -396,8 +408,10 @@ export function sessionToProfile(session: Session): AuthUserProfile {
 }
 
 export function getPublicConfigSummary() {
+  const apiBaseUrl = resolveApiBaseUrl();
   return {
-    apiBaseUrl: import.meta.env.VITE_API_BASE_URL || "http://localhost:8000",
+    apiBaseUrl,
+    apiBaseUrlConfigured: Boolean(apiBaseUrl),
     supabaseConfigured: isSupabaseConfigured(),
     supabaseUrlPreview: isSupabaseConfigured()
       ? SUPABASE_URL

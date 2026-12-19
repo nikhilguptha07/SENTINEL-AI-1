@@ -71,6 +71,7 @@ def build_feedback_idempotency_key(
             "confirmed_root_cause": (payload.confirmed_root_cause or "").strip() or None,
             "successful_fix": (payload.successful_fix or "").strip() or None,
             "failed_fixes": [item.strip() for item in payload.failed_fixes if item.strip()],
+            "recommendation_helpful": payload.recommendation_helpful,
             "engineer_notes": (payload.engineer_notes or "").strip() or None,
         },
         sort_keys=True,
@@ -465,6 +466,7 @@ class IncidentAgentService:
             and (existing.confirmed_root_cause or None) == (payload.confirmed_root_cause or None)
             and (existing.successful_fix or None) == (payload.successful_fix or None)
             and list(existing.failed_fixes or []) == list(payload.failed_fixes or [])
+            and existing.recommendation_helpful == payload.recommendation_helpful
             and (existing.engineer_notes or None) == (payload.engineer_notes or None)
         )
 
@@ -630,29 +632,35 @@ class IncidentAgentService:
         memory_reference_id: str | None = None
 
         if exact_ref is not None:
-            # Prior attempt already saved the exact memory_references row for this feedback; reconcile job & flag.
-            memory_reference_id = (
+            # Prior attempt already saved the exact memory_references row for this feedback;
+            # atomically validate the active lease, mark feedback retained, and complete the job.
+            existing_ref_id = (
                 exact_ref.hindsight_document_id or str(exact_ref.memory_reference_id)
             )
             try:
-                self._repo.mark_feedback_memory_retained(
-                    feedback_record.feedback_id,
-                    organization_id=incident.organization_id,
-                    user_id=user_id,
-                )
-                self._repo.complete_feedback_retention_job(
+                _completed_job, memory_reference_id = self._repo.finalize_feedback_retention_job(
                     job_id=job.job_id,
                     organization_id=incident.organization_id,
+                    incident_id=incident.incident_id,
                     feedback_id=feedback_record.feedback_id,
                     user_id=user_id,
                     claim_token=claim_token,
+                    bank_id=bank_id,
                     hindsight_document_id=job.hindsight_document_id,
-                    memory_reference_id=memory_reference_id,
+                    verified=bool(exact_ref.verified),
+                    summary=exact_ref.summary,
+                    metadata={},
+                    existing_memory_reference_id=existing_ref_id,
                 )
                 memory_retained = True
                 warnings.append("Reconciled prior feedback retention record idempotently.")
             except AppError as exc:
-                warnings.append(exc.message)
+                if exc.code == "STALE_WORKER_CLAIM":
+                    warnings.append(
+                        "Worker lease expired before completion; stale completion rejected."
+                    )
+                else:
+                    warnings.append(exc.message)
         else:
             feedback_payload = outcome_check_payload.model_copy(
                 update={"feedback_id": str(feedback_record.feedback_id)}
@@ -666,7 +674,6 @@ class IncidentAgentService:
 
             if retain_res.status == MemoryOperationStatus.SUCCESS:
                 persisted_doc_id = job.hindsight_document_id
-                memory_reference_id = persisted_doc_id
                 ref_summary = (
                     "Confirmed root cause and remediation feedback retained in Hindsight."
                     if verified_resolution
@@ -682,43 +689,36 @@ class IncidentAgentService:
                 elif retain_res.document_id and retain_res.document_id != persisted_doc_id:
                     ref_metadata["hindsight_operation_id"] = retain_res.document_id
                 try:
-                    mem_ref = self._repo.save_memory_reference(
+                    _completed_job, memory_reference_id = self._repo.finalize_feedback_retention_job(
+                        job_id=job.job_id,
                         organization_id=incident.organization_id,
                         incident_id=incident.incident_id,
                         feedback_id=feedback_record.feedback_id,
+                        user_id=user_id,
+                        claim_token=claim_token,
                         bank_id=bank_id,
-                        operation=MemoryOperation.RETAIN.value,
                         hindsight_document_id=persisted_doc_id,
                         verified=verified_resolution,
                         summary=ref_summary,
-                        user_id=user_id,
                         metadata=ref_metadata,
-                    )
-                    if memory_reference_id is None:
-                        memory_reference_id = str(mem_ref.memory_reference_id)
-                    self._repo.mark_feedback_memory_retained(
-                        feedback_record.feedback_id,
-                        organization_id=incident.organization_id,
-                        user_id=user_id,
-                    )
-                    self._repo.complete_feedback_retention_job(
-                        job_id=job.job_id,
-                        organization_id=incident.organization_id,
-                        feedback_id=feedback_record.feedback_id,
-                        user_id=user_id,
-                        claim_token=claim_token,
-                        hindsight_document_id=persisted_doc_id,
-                        memory_reference_id=memory_reference_id,
+                        existing_memory_reference_id=None,
                     )
                     memory_retained = True
                 except AppError as exc:
+                    memory_reference_id = None
                     if exc.code == "STALE_WORKER_CLAIM":
                         warnings.append(
                             "Worker lease expired before completion; stale completion rejected."
                         )
-                    else:
+                    elif exc.code == "DATABASE_MIGRATION_REQUIRED":
+                        warnings.append(exc.message)
+                    elif verified_resolution:
                         warnings.append(
                             "Verified outcome retained in Hindsight, but local database audit reconciliation failed."
+                        )
+                    else:
+                        warnings.append(
+                            "Unverified feedback observation retained in Hindsight, but local database audit reconciliation failed."
                         )
             else:
                 try:
@@ -761,13 +761,40 @@ class IncidentAgentService:
         """Return stored memory references and optional live recall/reflect trace."""
         org_id_str = str(incident.organization_id)
         bank_id = self._memory.bank_id_for_org(org_id_str)
-        items = self._repo.list_memory_references(
+        raw_items = self._repo.list_memory_references(
             incident.incident_id,
             user_id=user_id,
             organization_id=incident.organization_id,
         )
+        feedback_by_id = {
+            fb.feedback_id: fb
+            for fb in self._repo.list_feedback_for_incident(
+                incident.incident_id,
+                user_id=user_id,
+                organization_id=incident.organization_id,
+            )
+        }
+        items = []
+        safe_service = redact_for_external(incident.service_name)
+        for ref in raw_items:
+            linked_fb = feedback_by_id.get(ref.feedback_id) if ref.feedback_id else None
+            updates: dict[str, Any] = {
+                "incident_id": incident.incident_id,
+                "service_name": safe_service,
+            }
+            if linked_fb is not None and _enum_val(ref.operation) == MemoryOperation.RETAIN.value:
+                updates.update(
+                    {
+                        "confirmed_root_cause": linked_fb.confirmed_root_cause,
+                        "successful_fix": linked_fb.successful_fix,
+                        "failed_fixes": list(linked_fb.failed_fixes or []),
+                    }
+                )
+            items.append(ref.model_copy(update=updates))
         live_recall: list[RecalledMemoryItem] | None = None
         live_reflect: str | None = None
+        live_recall_status: str | None = None
+        live_reflect_status: str | None = None
         warnings: list[str] = []
 
         if refresh:
@@ -781,6 +808,7 @@ class IncidentAgentService:
                     memory_enabled=True,
                 )
             )
+            live_recall_status = str(_enum_val(recall_res.status))
             warnings.extend(recall_res.warnings)
             live_recall = [
                 RecalledMemoryItem(
@@ -807,6 +835,7 @@ class IncidentAgentService:
                     memory_enabled=True,
                 )
             )
+            live_reflect_status = str(_enum_val(reflect_res.status))
             warnings.extend(reflect_res.warnings)
             if reflect_res.insight_text:
                 live_reflect = redact_for_external(reflect_res.insight_text)
@@ -817,6 +846,8 @@ class IncidentAgentService:
             items=items,
             live_recall=live_recall,
             live_reflect=live_reflect,
+            live_recall_status=live_recall_status,
+            live_reflect_status=live_reflect_status,
             warnings=warnings,
         )
 

@@ -14,7 +14,8 @@ from memory.redaction import redact_sensitive_text
 logger = logging.getLogger("sentinel.memory")
 
 DEFAULT_HINDSIGHT_BASE_URL = "https://api.hindsight.vectorize.io"
-DEFAULT_HINDSIGHT_TIMEOUT = 120.0
+DEFAULT_HINDSIGHT_TIMEOUT = 15.0
+DEFAULT_HINDSIGHT_MAX_ATTEMPTS = 2
 _BANK_SEGMENT_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 _PLACEHOLDER_MARKERS = ("your_hindsight_api_key", "changeme", "placeholder")
 
@@ -32,6 +33,21 @@ def _resolve_default_timeout(timeout: float | None) -> float:
         except ValueError:
             pass
     return DEFAULT_HINDSIGHT_TIMEOUT
+
+
+def _resolve_default_max_attempts(max_attempts: int | None) -> int:
+    """Resolve SDK max attempts from argument or ``HINDSIGHT_MAX_ATTEMPTS`` env var."""
+    if max_attempts is not None:
+        return max(1, int(max_attempts))
+    raw = os.getenv("HINDSIGHT_MAX_ATTEMPTS", "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+            if parsed >= 1:
+                return parsed
+        except ValueError:
+            pass
+    return DEFAULT_HINDSIGHT_MAX_ATTEMPTS
 
 
 def ensure_sync_event_loop() -> None:
@@ -110,7 +126,7 @@ class HindsightMemoryClient:
         api_key: str | None = None,
         base_url: str | None = None,
         timeout: float | None = None,
-        max_attempts: int = 3,
+        max_attempts: int | None = None,
     ) -> None:
         resolved_key = api_key if api_key is not None else os.getenv("HINDSIGHT_API_KEY", "")
         resolved_url = (
@@ -121,7 +137,7 @@ class HindsightMemoryClient:
         self.api_key = resolved_key.strip()
         self.base_url = resolved_url.strip().rstrip("/")
         self.timeout = _resolve_default_timeout(timeout)
-        self.max_attempts = max(1, max_attempts)
+        self.max_attempts = _resolve_default_max_attempts(max_attempts)
         self._client: Any | None = None
 
     @property
@@ -207,7 +223,7 @@ def initialize_memory_client(
     api_key: str | None = None,
     base_url: str | None = None,
     timeout: float | None = None,
-    max_attempts: int = 3,
+    max_attempts: int | None = None,
 ) -> HindsightMemoryClient:
     """Factory helper for initializing ``HindsightMemoryClient`` from args or environment."""
     return HindsightMemoryClient(

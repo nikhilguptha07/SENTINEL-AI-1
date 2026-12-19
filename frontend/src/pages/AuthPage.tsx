@@ -69,7 +69,7 @@ export function AuthPage() {
   const [mode, setMode] = useState<"signin" | "signup">("signin");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [fullName, setFullName] = useState("Elena Vance");
+  const [fullName, setFullName] = useState("");
   const [organizationName, setOrganizationName] = useState("");
   const [role, setRole] = useState<"Security Analyst" | "Admin">("Security Analyst");
   const [authState, setAuthState] = useState<GatewayAuthState>(
@@ -78,6 +78,7 @@ export function AuthPage() {
   const [localError, setLocalError] = useState<string | null>(null);
   const navTimerRef = useRef<number | null>(null);
   const demoVerifyTimerRef = useRef<number | null>(null);
+  const submittingRef = useRef(false);
 
   const publicConfig = getPublicConfigSummary();
   const demoAuthAllowed = isDemoAuthAllowed();
@@ -101,6 +102,9 @@ export function AuthPage() {
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current || authState === "submitting" || authState === "verifying") {
+      return;
+    }
     setLocalError(null);
     if (!email.trim() || !password) {
       setLocalError("Email and password are required.");
@@ -109,33 +113,41 @@ export function AuthPage() {
       return;
     }
 
+    submittingRef.current = true;
     setAuthState("submitting");
     const timer = window.setTimeout(() => setAuthState("verifying"), 140);
-    const ok =
-      mode === "signin"
-        ? await signInWithEmail(email.trim(), password)
-        : await signUpWithEmail(
-            email.trim(),
-            password,
-            fullName.trim() || "Operator",
-            organizationName.trim() || undefined,
-          );
-    window.clearTimeout(timer);
+    try {
+      const ok =
+        mode === "signin"
+          ? await signInWithEmail(email.trim(), password)
+          : await signUpWithEmail(
+              email.trim(),
+              password,
+              fullName.trim() || "Operator",
+              organizationName.trim() || undefined,
+            );
+      window.clearTimeout(timer);
 
-    if (ok) {
-      setAuthState("success");
-      soundEngine.play("authSuccess");
-      navTimerRef.current = window.setTimeout(
-        () => navigate(redirectTarget, { replace: true }),
-        950,
-      );
-    } else {
-      setAuthState("failed");
-      soundEngine.play("authFailure");
+      if (ok) {
+        setAuthState("success");
+        soundEngine.play("authSuccess");
+        navTimerRef.current = window.setTimeout(
+          () => navigate(redirectTarget, { replace: true }),
+          950,
+        );
+      } else {
+        setAuthState("failed");
+        soundEngine.play("authFailure");
+      }
+    } finally {
+      window.clearTimeout(timer);
+      submittingRef.current = false;
     }
   };
 
   const handleDemoAccess = () => {
+    if (submittingRef.current || authState === "verifying") return;
+    submittingRef.current = true;
     setLocalError(null);
     setAuthState("verifying");
     const demoEmail =
@@ -144,6 +156,7 @@ export function AuthPage() {
         : "analyst.ops@sentinel-ai.local";
     const ok = continueInDemoMode(demoEmail, role);
     if (!ok) {
+      submittingRef.current = false;
       setAuthState("failed");
       soundEngine.play("authFailure");
       return;
@@ -151,10 +164,10 @@ export function AuthPage() {
     demoVerifyTimerRef.current = window.setTimeout(() => {
       setAuthState("success");
       soundEngine.play("authSuccess");
-      navTimerRef.current = window.setTimeout(
-        () => navigate(redirectTarget, { replace: true }),
-        750,
-      );
+      navTimerRef.current = window.setTimeout(() => {
+        submittingRef.current = false;
+        navigate(redirectTarget, { replace: true });
+      }, 750);
     }, 320);
   };
 
@@ -210,7 +223,9 @@ export function AuthPage() {
               <span>
                 {publicConfig.supabaseConfigured
                   ? "Connected"
-                  : "Local Development Mode"}
+                  : demoAuthAllowed
+                    ? "Local Development Mode"
+                    : "Configuration Required"}
               </span>
             </div>
           </div>
@@ -347,8 +362,17 @@ export function AuthPage() {
                   </>
                 ) : null}
 
-                <Button type="submit" className="w-full" size="lg">
-                  {mode === "signin" ? "Authenticate" : "Create Operator Account"}
+                <Button
+                  type="submit"
+                  className="w-full"
+                  size="lg"
+                  disabled={authState === "submitting" || authState === "verifying"}
+                >
+                  {authState === "submitting" || authState === "verifying"
+                    ? "Verifying..."
+                    : mode === "signin"
+                      ? "Authenticate"
+                      : "Create Operator Account"}
                 </Button>
               </form>
 

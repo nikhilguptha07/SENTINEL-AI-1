@@ -133,7 +133,7 @@ def test_settings() -> Settings:
         APP_ENV="development",
         GROQ_API_KEY="dummy-groq-test-key",
         GROQ_MODEL="openai/gpt-oss-120b",
-        GROQ_FALLBACK_MODEL="qwen/qwen3-32b",
+        GROQ_FALLBACK_MODEL="qwen/qwen3.8-27b",
         GROQ_TIMEOUT_SECONDS=15.0,
         GROQ_MAX_RETRIES=1,
         MEMORY_ADAPTER_MODE="mock",

@@ -43,22 +43,22 @@ export interface CreateIncidentRequest {
   description: string;
   error_logs: string;
   reported_severity?: Severity;
-  metadata?: Record<string, string>;
+  metadata?: Record<string, unknown>;
 }
 
 export interface Incident {
   incident_id: string;
   organization_id: string;
-  created_by: string;
+  created_by: string | null;
   title: string;
   service_name: string;
   environment: EnvironmentName;
   description: string;
   error_logs: string;
-  reported_severity: Severity;
-  classified_severity?: Severity;
+  reported_severity: Severity | null;
+  classified_severity?: Severity | null;
   status: IncidentStatus;
-  metadata: Record<string, string>;
+  metadata: Record<string, unknown>;
   created_at: string;
   updated_at: string;
 }
@@ -97,13 +97,13 @@ export interface RecommendedAction {
 
 export interface RecalledMemory {
   memory_id: string;
-  incident_ref: string;
-  service_name: string;
+  incident_ref: string | null;
+  service_name: string | null;
   summary: string;
-  outcome: string;
-  relevance_score: number;
+  outcome: string | null;
+  relevance_score: number | null;
   verified: boolean;
-  recorded_at: string;
+  recorded_at: string | null;
   failed_fixes?: string[];
   successful_fix?: string;
   confirmed_root_cause?: string;
@@ -134,7 +134,7 @@ export interface IncidentAnalysisResponse {
   memory_enabled: boolean;
   analysis_status: AnalysisStatus;
   warnings: string[];
-  model_used?: string;
+  model_used?: string | null;
   created_at?: string;
 }
 
@@ -144,7 +144,7 @@ export interface SubmitFeedbackRequest {
   confirmed_root_cause?: string;
   successful_fix?: string;
   failed_fixes: string[];
-  recommendation_helpful: boolean;
+  recommendation_helpful: boolean | null;
   engineer_notes?: string;
   retain_in_memory: boolean;
 }
@@ -159,11 +159,21 @@ export interface SubmitFeedbackResponse {
   created_at: string;
 }
 
-export interface FeedbackRecord extends SubmitFeedbackRequest {
+export interface FeedbackRecord {
   feedback_id: string;
-  incident_id: string;
-  memory_retained: boolean;
-  memory_reference_id: string | null;
+  analysis_id?: string | null;
+  incident_id?: string;
+  outcome: FeedbackOutcome;
+  confirmed_root_cause?: string | null;
+  successful_fix?: string | null;
+  failed_fixes: string[];
+  recommendation_helpful: boolean | null;
+  engineer_notes?: string | null;
+  retained_in_memory: boolean;
+  /** Compatibility alias emitted by the local mock adapter. */
+  memory_retained?: boolean;
+  memory_reference_id?: string | null;
+  retain_in_memory?: boolean;
   created_at: string;
 }
 
@@ -175,9 +185,9 @@ export interface IncidentDetailResponse extends Incident {
 export interface MemoryReferenceItem {
   memory_reference_id: string;
   operation: "retain" | "recall" | "reflect";
-  hindsight_document_id: string;
+  hindsight_document_id: string | null;
   verified: boolean;
-  summary: string;
+  summary: string | null;
   created_at: string;
   incident_id?: string;
   service_name?: string;
@@ -190,6 +200,11 @@ export interface IncidentMemoriesResponse {
   incident_id: string;
   bank_id: string;
   items: MemoryReferenceItem[];
+  live_recall?: RecalledMemory[] | null;
+  live_reflect?: string | null;
+  live_recall_status?: string | null;
+  live_reflect_status?: string | null;
+  warnings?: string[];
 }
 
 export interface DemoCompareRequest {

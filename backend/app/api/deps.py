@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from functools import lru_cache
 from uuid import UUID
 
@@ -35,7 +35,15 @@ def _get_shared_mock_memory_adapter() -> MockMemoryAdapter:
 
 
 def get_repository(settings: Settings = Depends(get_settings)) -> IncidentRepository:
-    """Resolve the active transactional repository (Supabase or in-memory fallback)."""
+    """Resolve the active transactional repository (never falls back to memory in staging/production)."""
+    if settings.is_production_like:
+        if settings.storage_backend_mode == "memory" or not settings.supabase_configured:
+            raise AppError(
+                status_code=503,
+                code="DATABASE_NOT_CONFIGURED",
+                message="Supabase persistence must be configured in staging/production.",
+            )
+        return SupabaseIncidentRepository(settings=settings)
     if settings.storage_backend_mode == "supabase":
         return SupabaseIncidentRepository(settings=settings)
     if settings.storage_backend_mode == "memory":
@@ -45,11 +53,22 @@ def get_repository(settings: Settings = Depends(get_settings)) -> IncidentReposi
     return _get_shared_in_memory_repo()
 
 
-def get_memory_adapter(settings: Settings = Depends(get_settings)) -> MemoryAdapter:
-    """Resolve the Hindsight memory adapter (real ``memory/`` package or temporary mock)."""
+def get_memory_adapter(settings: Settings = Depends(get_settings)) -> Iterator[MemoryAdapter]:
+    """Resolve the Hindsight memory adapter and close owned HTTP sessions after the request."""
     if settings.memory_adapter_mode == "mock":
-        return _get_shared_mock_memory_adapter()
-    return HindsightMemoryAdapter(settings=settings)
+        if settings.is_production_like:
+            raise AppError(
+                status_code=503,
+                code="MEMORY_NOT_CONFIGURED",
+                message="Mock memory adapter is disabled in staging/production.",
+            )
+        yield _get_shared_mock_memory_adapter()
+        return
+    adapter = HindsightMemoryAdapter(settings=settings)
+    try:
+        yield adapter
+    finally:
+        adapter.close()
 
 
 def get_groq_analyzer(settings: Settings = Depends(get_settings)) -> GroqIncidentAnalyzer:

@@ -8,13 +8,16 @@ export function EvidenceCard({ memory }: { memory: RecalledMemory }) {
     <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="font-mono text-indigo-700 dark:text-indigo-300">
-          {memory.memory_id} · Incident #{shortId(memory.incident_ref)}
+          {memory.memory_id}
+          {memory.incident_ref ? ` · Incident #${shortId(memory.incident_ref)}` : ""}
         </span>
         <div className="flex items-center gap-2">
           <Badge variant={memory.verified ? "emerald" : "neutral"}>
             {memory.verified ? "Verified Outcome" : "Unverified"}
           </Badge>
-          <Badge variant="glass">Relevance {formatConfidence(memory.relevance_score)}</Badge>
+          {memory.relevance_score != null ? (
+            <Badge variant="glass">Relevance {formatConfidence(memory.relevance_score)}</Badge>
+          ) : null}
         </div>
       </div>
 
@@ -39,7 +42,7 @@ export function EvidenceCard({ memory }: { memory: RecalledMemory }) {
       ) : null}
 
       <p className="font-mono text-[10px] text-secondary">
-        {memory.service_name} · {formatTimestamp(memory.recorded_at)}
+        {memory.service_name ?? "unknown-service"} · {formatTimestamp(memory.recorded_at)}
       </p>
     </div>
   );

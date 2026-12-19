@@ -1,0 +1,45 @@
+# Render Blueprint for SENTINEL AI Backend (FastAPI)
+# No secret values are stored here — supply all `sync: false` variables in Render Dashboard.
+services:
+  - type: web
+    name: sentinel-ai-backend
+    runtime: python
+    plan: free
+    buildCommand: pip install -r backend/requirements.txt && pip install -e .
+    startCommand: uvicorn backend.app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.11
+      - key: APP_ENV
+        value: production
+      - key: STORAGE_BACKEND_MODE
+        value: supabase
+      - key: MEMORY_ADAPTER_MODE
+        value: hindsight
+      - key: CORS_ORIGINS
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-120b
+      - key: GROQ_FALLBACK_MODEL
+        value: qwen/qwen3.8-27b
+      - key: GROQ_TIMEOUT_SECONDS
+        value: "10.0"
+      - key: GROQ_MAX_RETRIES
+        value: "0"
+      - key: HINDSIGHT_API_KEY
+        sync: false
+      - key: HINDSIGHT_BASE_URL
+        value: https://api.hindsight.vectorize.io
+      - key: HINDSIGHT_TIMEOUT
+        value: "8.0"
+      - key: HINDSIGHT_MAX_ATTEMPTS
+        value: "1"
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false

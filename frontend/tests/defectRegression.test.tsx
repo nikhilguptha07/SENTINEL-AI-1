@@ -45,6 +45,8 @@ function createMockContextValue(
     incidents: [],
     incidentDetails: {},
     memoriesByIncident: {},
+    memoryBankIdByIncident: {},
+    liveMemoryByIncident: {},
     metrics: null,
     selectedIncidentId: "",
     setSelectedIncidentId: () => {},
@@ -55,6 +57,7 @@ function createMockContextValue(
     clearActionError: () => {},
     refreshDashboard: async () => {},
     loadIncidentDetail: async () => null,
+    refreshIncidentMemories: async () => null,
     createIncident: async () => null,
     runAnalysis: async () => null,
     runComparison: async () => null,
@@ -124,23 +127,32 @@ describe("Defect Remediation Regression Tests (FE-INT-01, FE-AUTH-01, FE-AUTH-02
     expect(html).not.toContain("Primary Navigation");
   });
 
-  it("FE-AUTH-01: blocks unauthorized access to all console routes cleanly", () => {
-    const protectedPaths = [
-      "/dashboard",
-      "/incidents/new",
-      "/analysis",
-      "/history",
-      "/memory",
-      "/compare",
-      "/feedback",
-      "/response",
-      "/simulations",
-      "/settings",
-    ];
+  it("FE-AUTH-01: blocks unauthorized access to all console routes cleanly", async () => {
+    vi.stubEnv("VITE_SUPABASE_URL", "");
+    vi.stubEnv("VITE_SUPABASE_ANON_KEY", "");
+    vi.stubEnv("VITE_ENABLE_MOCK_FALLBACK", "false");
+    vi.resetModules();
+    try {
+      const { default: IsolatedApp } = await import("../src/App");
+      const protectedPaths = [
+        "/dashboard",
+        "/incidents/new",
+        "/analysis",
+        "/history",
+        "/memory",
+        "/compare",
+        "/feedback",
+        "/response",
+        "/simulations",
+        "/settings",
+      ];
 
-    for (const path of protectedPaths) {
-      const html = renderToStaticMarkup(<App initialPath={path} />);
-      expect(html, `Unauthenticated render of ${path} must redirect rather than expose console`).toBe("");
+      for (const path of protectedPaths) {
+        const html = renderToStaticMarkup(<IsolatedApp initialPath={path} />);
+        expect(html, `Unauthenticated render of ${path} must redirect rather than expose console`).toBe("");
+      }
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
 

@@ -31,6 +31,22 @@ class IncidentRepository(Protocol):
     def create_incident(self, user_id: UUID, payload: IncidentCreateRequest) -> IncidentResponse:
         """Persist a newly reported incident after verifying organization membership."""
 
+    def create_incident_idempotent(
+        self,
+        user_id: UUID,
+        payload: IncidentCreateRequest,
+        *,
+        idempotency_key: str,
+        request_fingerprint: str,
+        ttl_seconds: int = 86400,
+        now: datetime | None = None,
+    ) -> tuple[IncidentResponse, bool]:
+        """Atomically create or replay an incident scoped to ``(organization_id, idempotency_key)``.
+
+        Returns ``(incident, replayed)``. Raises ``AppError(409, "IDEMPOTENCY_CONFLICT", ...)``
+        when reusing an unexpired key with a different ``request_fingerprint``.
+        """
+
     def get_incident(
         self,
         incident_id: UUID,
@@ -184,6 +200,31 @@ class IncidentRepository(Protocol):
     ) -> FeedbackRetentionJob:
         """Complete a claimed retention job if and only if the fencing token and lease are valid."""
 
+    def finalize_feedback_retention_job(
+        self,
+        *,
+        job_id: UUID,
+        organization_id: UUID,
+        incident_id: UUID,
+        feedback_id: UUID,
+        user_id: UUID,
+        claim_token: str,
+        bank_id: str,
+        hindsight_document_id: str,
+        verified: bool,
+        summary: str | None,
+        metadata: dict[str, Any] | None = None,
+        existing_memory_reference_id: str | None = None,
+        now: datetime | None = None,
+    ) -> tuple[FeedbackRetentionJob, str]:
+        """Atomically verify active lease, upsert memory_reference, mark feedback retained, and complete job.
+
+        Returns ``(completed_job, memory_reference_id)``. Raises ``AppError(409, "STALE_WORKER_CLAIM", ...)``
+        if the lease expired or claim token no longer matches without mutating ``memory_references``
+        or ``incident_feedback``. Raises ``AppError(409, "DATABASE_RECONCILIATION_FAILED", ...)`` if
+        ``incident_feedback`` update affects zero rows.
+        """
+
     def fail_feedback_retention_job(
         self,
         *,
@@ -193,8 +234,9 @@ class IncidentRepository(Protocol):
         user_id: UUID,
         claim_token: str,
         error_message: str,
+        now: datetime | None = None,
     ) -> FeedbackRetentionJob:
-        """Transition a claimed retention job to retry_pending when still holding the active claim."""
+        """Transition a claimed retention job to retry_pending when still holding an unexpired claim."""
 
     def get_feedback_retention_job(
         self,

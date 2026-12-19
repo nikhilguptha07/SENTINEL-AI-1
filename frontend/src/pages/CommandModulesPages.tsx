@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   Bot,
@@ -9,6 +9,7 @@ import {
   Server,
   Sparkles,
 } from "lucide-react";
+import { EmptyState } from "@/components/common/EmptyState";
 import { SeverityBadge, StatusBadge } from "@/components/common/SeverityBadge";
 import { IncidentCard } from "@/components/shared/IncidentCard";
 import { StatusIndicator } from "@/components/shared/StatusIndicator";
@@ -31,6 +32,7 @@ import {
 } from "@/components/ui";
 import { useSentinelStore } from "@/hooks/useSentinelStore";
 import { buildAnalyzeIncidentPayload } from "@/services/sentinelService";
+import { selectLatestFeedback } from "@/hooks/sentinelCacheUtils";
 import { formatTimestamp, shortId } from "@/lib/utils";
 
 export function LiveMonitoringPage() {
@@ -66,20 +68,30 @@ export function LiveMonitoringPage() {
         </CardHeader>
 
         <CardContent className="grid gap-4 md:grid-cols-2">
-          {incidents.map((item) => (
-            <IncidentCard
-              key={item.incident_id}
-              incident={item}
-              onAnalyze={(id) => {
-                setSelectedIncidentId(id);
-                setActivePage("analysis");
-              }}
-              onFeedback={(id) => {
-                setSelectedIncidentId(id);
-                setActivePage("feedback");
-              }}
-            />
-          ))}
+          {incidents.length === 0 ? (
+            <div className="md:col-span-2">
+              <EmptyState
+                icon={Radio}
+                title="No active incidents"
+                description="Incidents submitted in this organization will appear here."
+              />
+            </div>
+          ) : (
+            incidents.map((item) => (
+              <IncidentCard
+                key={item.incident_id}
+                incident={item}
+                onAnalyze={(id) => {
+                  setSelectedIncidentId(id);
+                  setActivePage("analysis");
+                }}
+                onFeedback={(id) => {
+                  setSelectedIncidentId(id);
+                  setActivePage("feedback");
+                }}
+              />
+            ))
+          )}
         </CardContent>
       </Card>
     </div>
@@ -92,6 +104,7 @@ export function AiAnalystPage() {
     incidentDetails,
     selectedIncidentId,
     setSelectedIncidentId,
+    loadIncidentDetail,
     runAnalysis,
     actionLoading,
     setActivePage,
@@ -99,6 +112,12 @@ export function AiAnalystPage() {
 
   const detail = incidentDetails[selectedIncidentId];
   const analysis = detail?.latest_analysis ?? null;
+
+  useEffect(() => {
+    if (selectedIncidentId && !detail) {
+      void loadIncidentDetail(selectedIncidentId);
+    }
+  }, [detail, loadIncidentDetail, selectedIncidentId]);
 
   return (
     <div className="space-y-5">
@@ -159,6 +178,24 @@ export function AiAnalystPage() {
               <CardDescription>Model: {analysis.model_used ?? "Groq structured triage"}</CardDescription>
             </CardHeader>
             <CardContent className="space-y-3">
+              {analysis.analysis_status === "failed" ? (
+                <Alert variant="error" title="AI Analysis Failed">
+                  Groq synthesis could not complete; no hypotheses were fabricated.
+                </Alert>
+              ) : analysis.analysis_status === "degraded_no_memory" ? (
+                <Alert variant="warning" title="Hindsight Memory Unavailable">
+                  Analysis ran without historical recall/reflect evidence.
+                </Alert>
+              ) : null}
+              {analysis.warnings.length > 0 ? (
+                <Alert variant="warning" title="Warnings">
+                  <ul className="list-disc space-y-0.5 pl-4">
+                    {analysis.warnings.map((w, idx) => (
+                      <li key={idx}>{w}</li>
+                    ))}
+                  </ul>
+                </Alert>
+              ) : null}
               <p className="text-sm text-primary">{analysis.summary}</p>
               {analysis.root_cause_hypotheses.map((hyp, i) => (
                 <div key={i} className="rounded-xl border border-[var(--border-subtle)] bg-canvas/60 p-3 text-xs">
@@ -197,7 +234,7 @@ export function AiAnalystPage() {
 }
 
 export function AssetManagementPage() {
-  const { incidents, setSelectedIncidentId, setActivePage } = useSentinelStore();
+  const { incidents, metrics, setSelectedIncidentId, setActivePage } = useSentinelStore();
 
   const assets = useMemo(() => {
     const map = new Map<
@@ -242,12 +279,22 @@ export function AssetManagementPage() {
             <span>Monitored Service Inventory</span>
           </CardTitle>
           <CardDescription>
-            Aggregated dynamically from submitted organization incidents (no separate asset endpoint
-            required)
+            Aggregated dynamically from loaded organization incidents
+            {metrics && metrics.total_incidents > incidents.length
+              ? ` (${incidents.length} of ${metrics.total_incidents} loaded)`
+              : ""}
+            {" "}(no separate asset endpoint required)
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <ResponsiveTable>
+          {assets.length === 0 ? (
+            <EmptyState
+              icon={Server}
+              title="No monitored services yet"
+              description="Submit an incident to populate your organization service inventory."
+            />
+          ) : (
+            <ResponsiveTable>
             <TableHeader>
               <TableRow>
                 <TableHead>Service</TableHead>
@@ -292,7 +339,8 @@ export function AssetManagementPage() {
                 </TableRow>
               ))}
             </TableBody>
-          </ResponsiveTable>
+            </ResponsiveTable>
+          )}
         </CardContent>
       </Card>
     </div>
@@ -300,12 +348,33 @@ export function AssetManagementPage() {
 }
 
 export function ReportsAnalyticsPage() {
-  const { incidents, incidentDetails, selectedIncidentId, setSelectedIncidentId } =
-    useSentinelStore();
+  const {
+    incidents,
+    incidentDetails,
+    selectedIncidentId,
+    setSelectedIncidentId,
+    loadIncidentDetail,
+  } = useSentinelStore();
   const [copied, setCopied] = useState(false);
+  const requestedIdsRef = useRef<Set<string>>(new Set());
 
   const detail = incidentDetails[selectedIncidentId];
-  const latestFeedback = detail?.feedback_history?.[0];
+  const latestFeedback = selectLatestFeedback(detail?.feedback_history);
+
+  useEffect(() => {
+    if (!selectedIncidentId || detail) return;
+    if (requestedIdsRef.current.has(selectedIncidentId)) return;
+    requestedIdsRef.current.add(selectedIncidentId);
+    let active = true;
+    void loadIncidentDetail(selectedIncidentId).then((loaded) => {
+      if (!active || !loaded) {
+        requestedIdsRef.current.delete(selectedIncidentId);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [detail, loadIncidentDetail, selectedIncidentId]);
 
   const markdownReport = useMemo(() => {
     if (!detail) return "Select an incident to generate an evidence-grounded post-mortem draft.";
@@ -315,7 +384,7 @@ export function ReportsAnalyticsPage() {
       `- **Incident ID:** ${detail.incident_id}`,
       `- **Service / Environment:** ${detail.service_name} (${detail.environment})`,
       `- **Status:** ${detail.status.toUpperCase()}`,
-      `- **Reported / Classified Severity:** ${(detail.classified_severity ?? detail.reported_severity).toUpperCase()}`,
+      `- **Reported / Classified Severity:** ${(detail.classified_severity ?? detail.reported_severity ?? "medium").toUpperCase()}`,
       "",
       "## Observed Symptoms",
       detail.description,
@@ -329,7 +398,7 @@ export function ReportsAnalyticsPage() {
             `- **Confirmed Root Cause:** ${latestFeedback.confirmed_root_cause ?? "Pending"}`,
             `- **Successful Fix:** ${latestFeedback.successful_fix ?? "Pending"}`,
             `- **Failed Fixes Noted:** ${latestFeedback.failed_fixes.join("; ") || "None"}`,
-            `- **Hindsight Memory ID:** ${latestFeedback.memory_reference_id ?? "Not retained"}`,
+            `- **Retained in Hindsight:** ${latestFeedback.retained_in_memory ?? latestFeedback.memory_retained ? "Yes" : "No"}${latestFeedback.memory_reference_id ? ` (${latestFeedback.memory_reference_id})` : ""}`,
           ].join("\n")
         : "No verified engineer feedback recorded yet.",
     ].join("\n");

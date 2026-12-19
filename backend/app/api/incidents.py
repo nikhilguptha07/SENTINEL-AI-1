@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Header, Query, Response, status
 
 from backend.app.api.deps import (
     get_incident_agent,
@@ -30,6 +33,40 @@ from backend.app.services.incident_agent import IncidentAgentService
 
 router = APIRouter(prefix="/incidents", tags=["incidents"])
 
+_IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+
+def _validate_idempotency_key(raw_key: str | None) -> str | None:
+    if raw_key is None:
+        return None
+    cleaned = raw_key.strip()
+    if not cleaned:
+        raise AppError(
+            status_code=422,
+            code="VALIDATION_ERROR",
+            message="Idempotency-Key header must not be blank.",
+        )
+    if not _IDEMPOTENCY_KEY_RE.fullmatch(cleaned):
+        raise AppError(
+            status_code=422,
+            code="VALIDATION_ERROR",
+            message=(
+                "Idempotency-Key must be 1-128 characters using letters, digits, "
+                "'.', '_', ':', or '-'."
+            ),
+        )
+    return cleaned
+
+
+def _incident_request_fingerprint(payload: IncidentCreateRequest) -> str:
+    canonical = json.dumps(
+        payload.model_dump(mode="json"),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
 
 def _get_authorized_incident(
     incident_id: UUID,
@@ -54,11 +91,34 @@ def _get_authorized_incident(
 )
 def create_incident(
     payload: IncidentCreateRequest,
+    response: Response,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     user: AuthenticatedUser = Depends(get_current_user),
     repository: IncidentRepository = Depends(get_repository),
 ) -> IncidentResponse:
-    """Create and persist a new engineering incident."""
+    """Create and persist a new engineering incident (supports optional ``Idempotency-Key``)."""
     role = require_org_membership(repository, user, payload.organization_id)
+    validated_key = _validate_idempotency_key(idempotency_key)
+    if validated_key is not None:
+        fingerprint = _incident_request_fingerprint(payload)
+        created, replayed = repository.create_incident_idempotent(
+            user.user_id,
+            payload,
+            idempotency_key=validated_key,
+            request_fingerprint=fingerprint,
+        )
+        if replayed:
+            response.status_code = status.HTTP_200_OK
+            response.headers["X-Idempotency-Replayed"] = "true"
+        log_audit_event(
+            "incident.created" if not replayed else "incident.create_replayed",
+            incident_id=created.incident_id,
+            organization_id=created.organization_id,
+            service_name=created.service_name,
+            environment=created.environment,
+        )
+        return sanitize_incident_for_role(created, role)
+
     created = repository.create_incident(user.user_id, payload)
     log_audit_event(
         "incident.created",
@@ -82,8 +142,9 @@ def list_incidents(
     repository: IncidentRepository = Depends(get_repository),
 ) -> IncidentListResponse:
     """List incidents scoped to the caller's authorized organization(s)."""
+    prechecked_role: str | None = None
     if organization_id is not None:
-        require_org_membership(repository, user, organization_id)
+        prechecked_role = require_org_membership(repository, user, organization_id)
         org_ids = [organization_id]
     else:
         org_ids = repository.get_user_organization_ids(user.user_id)
@@ -97,8 +158,17 @@ def list_incidents(
         offset=offset,
         user_id=user.user_id,
     )
-    roles = {repository.get_org_member_role(user.user_id, oid) for oid in org_ids}
-    if org_ids and (not roles or not roles.issubset({"owner", "admin"})):
+    unique_org_ids = list(dict.fromkeys(org_ids))
+    if prechecked_role is not None:
+        all_privileged = prechecked_role in ("owner", "admin")
+    else:
+        all_privileged = bool(unique_org_ids)
+        for oid in unique_org_ids:
+            role = repository.get_org_member_role(user.user_id, oid)
+            if role not in ("owner", "admin"):
+                all_privileged = False
+                break
+    if unique_org_ids and not all_privileged:
         items = [
             item.model_copy(
                 update={

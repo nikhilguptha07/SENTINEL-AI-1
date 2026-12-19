@@ -71,7 +71,11 @@ export function OverviewPage() {
     () => incidents.filter((item) => item.severity === "critical").length,
     [incidents],
   );
-  const totalMemories = metrics?.verified_memories_retained ?? Object.values(memoriesByIncident).flat().length;
+  const totalMemories =
+    metrics?.verified_memories_retained ??
+    Object.values(memoriesByIncident)
+      .flat()
+      .filter((m) => m.operation === "retain" && m.verified).length;
 
   const priorityQueue = useMemo(() => {
     return [...incidents]
@@ -98,7 +102,11 @@ export function OverviewPage() {
   }, [incidents, metrics]);
 
   const recentMemories = useMemo(
-    () => Object.values(memoriesByIncident).flat().slice(0, 3),
+    () =>
+      Object.values(memoriesByIncident)
+        .flat()
+        .filter((m) => m.operation === "retain" && m.verified)
+        .slice(0, 3),
     [memoriesByIncident],
   );
 
@@ -125,9 +133,19 @@ export function OverviewPage() {
             <ShieldAlert className="h-4 w-4 text-amber-400" aria-hidden="true" />
           </div>
           <p className="mt-2 font-display text-3xl font-semibold text-primary">
-            <AnimatedCounter value={openCount} />
+            <AnimatedCounter
+              value={
+                metrics
+                  ? Math.max(0, metrics.total_incidents - metrics.resolved_incidents)
+                  : openCount
+              }
+            />
           </p>
-          <p className="mt-1 font-mono text-[11px] text-muted">Active triage queue</p>
+          <p className="mt-1 font-mono text-[11px] text-muted">
+            {metrics
+              ? "Active org triage queue"
+              : `Loaded ${incidents.length} incident(s)`}
+          </p>
         </div>
 
         <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
@@ -136,9 +154,13 @@ export function OverviewPage() {
             <Badge variant="rose">P1</Badge>
           </div>
           <p className="mt-2 font-display text-3xl font-semibold text-rose-400">
-            <AnimatedCounter value={criticalCount} />
+            <AnimatedCounter value={metrics?.severity_breakdown.critical ?? criticalCount} />
           </p>
-          <p className="mt-1 font-mono text-[11px] text-muted">High-risk gate active</p>
+          <p className="mt-1 font-mono text-[11px] text-muted">
+            {metrics
+              ? "Org total (high-risk gate active)"
+              : `Loaded ${incidents.length} incident(s)`}
+          </p>
         </div>
 
         <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
@@ -322,14 +344,14 @@ export function OverviewPage() {
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-mono text-[11px] text-accent">
-                        {mem.hindsight_document_id}
+                        {mem.hindsight_document_id ?? mem.memory_reference_id.slice(0, 8)}
                       </span>
                       <span className="inline-flex items-center gap-1 font-mono text-[10px] text-emerald-500">
                         <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
                         Verified
                       </span>
                     </div>
-                    <p className="mt-1 line-clamp-2 text-secondary">{mem.summary}</p>
+                    <p className="mt-1 line-clamp-2 text-secondary">{mem.summary ?? "No summary recorded."}</p>
                   </div>
                 ))
               )}

@@ -80,10 +80,18 @@ class HindsightMemoryAdapter:
         settings: Settings,
         client: HindsightMemoryClient | None = None,
     ) -> None:
+        self._owns_client = client is None
         self._client = client or HindsightMemoryClient(
             api_key=settings.hindsight_api_key,
             base_url=settings.hindsight_base_url,
+            timeout=settings.hindsight_timeout_seconds,
+            max_attempts=settings.hindsight_max_attempts,
         )
+
+    def close(self) -> None:
+        """Close the owned Hindsight client session when request-scoped."""
+        if self._owns_client:
+            self._client.close()
 
     def bank_id_for_org(self, organization_id: str) -> str:
         return build_org_bank_id(organization_id)

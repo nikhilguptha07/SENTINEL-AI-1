@@ -96,9 +96,18 @@ export function MemoryComparisonPage() {
             <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
               <p className="text-xs text-secondary">Recalled Precedent Matches</p>
               <p className="mt-1.5 font-display text-2xl font-semibold text-accent">
-                {comparison.observable_differences.recalled_memory_count}
+                {comparison.with_memory.analysis_status === "failed" ||
+                comparison.with_memory.analysis_status === "degraded_no_memory"
+                  ? "N/A"
+                  : comparison.observable_differences.recalled_memory_count}
               </p>
-              <p className="mt-0.5 font-mono text-[11px] text-muted">Retrieved vs 0 in Memory OFF</p>
+              <p className="mt-0.5 font-mono text-[11px] text-muted">
+                {comparison.with_memory.analysis_status === "failed"
+                  ? "Memory-enabled analysis failed"
+                  : comparison.with_memory.analysis_status === "degraded_no_memory"
+                    ? "Hindsight memory unavailable"
+                    : "Retrieved vs 0 in Memory OFF"}
+              </p>
             </div>
             <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
               <p className="text-xs text-secondary">Cited Evidence References</p>
@@ -110,7 +119,13 @@ export function MemoryComparisonPage() {
             <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
               <p className="text-xs text-secondary">Hindsight Reflect Synthesis</p>
               <p className="mt-1.5 font-display text-2xl font-semibold text-emerald-400">
-                {comparison.observable_differences.had_reflection_insight ? "Active" : "Recall Only"}
+                {comparison.with_memory.analysis_status === "failed"
+                  ? "Failed"
+                  : comparison.with_memory.analysis_status === "degraded_no_memory"
+                    ? "Unavailable"
+                    : comparison.observable_differences.had_reflection_insight
+                      ? "Active"
+                      : "Recall Only"}
               </p>
               <p className="mt-0.5 font-mono text-[11px] text-muted">Cross-incident pattern extraction</p>
             </div>
@@ -125,7 +140,12 @@ export function MemoryComparisonPage() {
                   <CardTitle className="font-display text-base font-medium text-primary">
                     Without Hindsight Memory
                   </CardTitle>
-                  <Badge variant="neutral">memory_enabled = false</Badge>
+                  <div className="flex items-center gap-1.5">
+                    {comparison.without_memory.analysis_status === "failed" ? (
+                      <Badge variant="rose">FAILED</Badge>
+                    ) : null}
+                    <Badge variant="neutral">memory_enabled = false</Badge>
+                  </div>
                 </div>
                 <CardDescription className="text-xs text-secondary">
                   Pure single-incident diagnosis without retained resolutions or failed-fix alerts
@@ -144,28 +164,79 @@ export function MemoryComparisonPage() {
                   {comparison.without_memory.summary}
                 </div>
 
-                <Alert variant="warning" title="0 Historical Records Retrieved">
-                  Stateless analysis produces plausible guesses without visibility into previous failed
-                  remediation attempts on this service.
-                </Alert>
+                {comparison.without_memory.analysis_status === "failed" ? (
+                  <Alert variant="error" title="Stateless AI Analysis Failed">
+                    Automated analysis could not complete for this run. No root-cause hypotheses or
+                    remediation steps were generated.
+                  </Alert>
+                ) : (
+                  <Alert variant="warning" title="0 Historical Records Retrieved">
+                    Stateless analysis produces plausible guesses without visibility into previous
+                    failed remediation attempts on this service.
+                  </Alert>
+                )}
 
-                <div className="space-y-2">
-                  <p className="text-xs font-medium text-secondary">Hypotheses</p>
-                  {comparison.without_memory.root_cause_hypotheses.map((hyp, idx) => (
-                    <div
-                      key={idx}
-                      className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-secondary)] p-3 text-xs"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <Badge variant="amber">Unverified Guess</Badge>
-                        <span className="font-mono text-[11px] text-muted">
-                          {formatConfidence(hyp.confidence)}
-                        </span>
+                {comparison.without_memory.root_cause_hypotheses.length > 0 ? (
+                  <div className="space-y-2">
+                    <p className="text-xs font-medium text-secondary">Hypotheses</p>
+                    {comparison.without_memory.root_cause_hypotheses.map((hyp, idx) => (
+                      <div
+                        key={idx}
+                        className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-secondary)] p-3 text-xs"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <Badge variant="amber">Unverified Guess</Badge>
+                          <span className="font-mono text-[11px] text-muted">
+                            {formatConfidence(hyp.confidence)}
+                          </span>
+                        </div>
+                        <p className="mt-1.5 font-medium text-primary">{hyp.hypothesis}</p>
                       </div>
-                      <p className="mt-1.5 font-medium text-primary">{hyp.hypothesis}</p>
-                    </div>
-                  ))}
-                </div>
+                    ))}
+                  </div>
+                ) : null}
+
+                {comparison.without_memory.recommended_actions.length > 0 ? (
+                  <div className="space-y-2">
+                    <p className="text-xs font-medium text-secondary">Recommended Actions</p>
+                    {comparison.without_memory.recommended_actions.map((action) => (
+                      <div
+                        key={action.step}
+                        className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-secondary)] p-3 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge
+                            variant={
+                              action.risk_level === "requires_engineer_approval"
+                                ? "rose"
+                                : "teal"
+                            }
+                          >
+                            {action.risk_level === "requires_engineer_approval"
+                              ? "Approval Required"
+                              : "Safe Read-Only"}
+                          </Badge>
+                          <Badge variant="neutral">{action.source}</Badge>
+                        </div>
+                        <p className="mt-1.5 text-primary">
+                          <strong>Step {action.step}:</strong> {action.action}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+
+                {comparison.without_memory.warnings.length > 0 ? (
+                  <div className="space-y-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200">
+                    <p className="flex items-center gap-1.5 font-semibold">
+                      <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Telemetry Notices</span>
+                    </p>
+                    {comparison.without_memory.warnings.map((w, idx) => (
+                      <p key={idx}>{w}</p>
+                    ))}
+                  </div>
+                ) : null}
               </CardContent>
             </Card>
 
@@ -176,7 +247,14 @@ export function MemoryComparisonPage() {
                   <CardTitle className="font-display text-base font-medium text-primary">
                     With Hindsight Persistent Memory
                   </CardTitle>
-                  <Badge variant="indigo">memory_enabled = true</Badge>
+                  <div className="flex items-center gap-1.5">
+                    {comparison.with_memory.analysis_status === "failed" ? (
+                      <Badge variant="rose">FAILED</Badge>
+                    ) : comparison.with_memory.analysis_status === "degraded_no_memory" ? (
+                      <Badge variant="amber">DEGRADED</Badge>
+                    ) : null}
+                    <Badge variant="indigo">memory_enabled = true</Badge>
+                  </div>
                 </div>
                 <CardDescription className="text-xs text-secondary">
                   Grounded in organization-scoped historical outcomes, citations, and anti-patterns
@@ -185,7 +263,7 @@ export function MemoryComparisonPage() {
 
               <CardContent className="space-y-4 pt-4">
                 <MemoryGraph
-                  memoryEnabled={true}
+                  memoryEnabled={comparison.with_memory.analysis_status === "completed"}
                   incidentId={comparison.incident_id}
                   recalledMemories={comparison.with_memory.recalled_memories}
                   hasReflection={comparison.observable_differences.had_reflection_insight}
@@ -195,7 +273,17 @@ export function MemoryComparisonPage() {
                   {comparison.with_memory.summary}
                 </div>
 
-                {comparison.with_memory.recalled_memories.length > 0 ? (
+                {comparison.with_memory.analysis_status === "failed" ? (
+                  <Alert variant="error" title="Memory-Enabled AI Analysis Failed">
+                    Automated analysis could not complete; Hindsight recall results cannot be
+                    interpreted as a completed comparison.
+                  </Alert>
+                ) : comparison.with_memory.analysis_status === "degraded_no_memory" ? (
+                  <Alert variant="warning" title="Hindsight Memory Unavailable (Degraded Mode)">
+                    Hindsight did NOT execute successfully for this run. Recommendations below were
+                    generated without historical memory evidence.
+                  </Alert>
+                ) : comparison.with_memory.recalled_memories.length > 0 ? (
                   <div className="space-y-2.5">
                     <p className="flex items-center gap-1.5 text-xs font-medium text-secondary">
                       <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" aria-hidden="true" />
@@ -211,6 +299,36 @@ export function MemoryComparisonPage() {
                     signature.
                   </Alert>
                 )}
+
+                {comparison.with_memory.recommended_actions.length > 0 ? (
+                  <div className="space-y-2">
+                    <p className="text-xs font-medium text-secondary">Recommended Actions</p>
+                    {comparison.with_memory.recommended_actions.map((action) => (
+                      <div
+                        key={action.step}
+                        className="rounded-lg border border-accent/25 bg-[var(--bg-secondary)] p-3 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge
+                            variant={
+                              action.risk_level === "requires_engineer_approval"
+                                ? "rose"
+                                : "teal"
+                            }
+                          >
+                            {action.risk_level === "requires_engineer_approval"
+                              ? "Approval Required"
+                              : "Safe Read-Only"}
+                          </Badge>
+                          <Badge variant="indigo">{action.source}</Badge>
+                        </div>
+                        <p className="mt-1.5 text-primary">
+                          <strong>Step {action.step}:</strong> {action.action}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
 
                 {comparison.with_memory.warnings.length > 0 ? (
                   <div className="space-y-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200">

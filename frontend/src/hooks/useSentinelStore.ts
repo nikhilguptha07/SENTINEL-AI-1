@@ -9,6 +9,7 @@ import type {
   HealthResponse,
   IncidentAnalysisResponse,
   IncidentDetailResponse,
+  IncidentMemoriesResponse,
   IncidentSummaryItem,
   MemoryReferenceItem,
   OperationalMetricsResponse,
@@ -58,6 +59,8 @@ export interface SentinelContextValue {
   incidents: IncidentSummaryItem[];
   incidentDetails: Record<string, IncidentDetailResponse>;
   memoriesByIncident: Record<string, MemoryReferenceItem[]>;
+  memoryBankIdByIncident: Record<string, string>;
+  liveMemoryByIncident: Record<string, IncidentMemoriesResponse>;
   metrics: OperationalMetricsResponse | null;
   selectedIncidentId: string;
   setSelectedIncidentId: (incidentId: string) => void;
@@ -68,8 +71,13 @@ export interface SentinelContextValue {
   clearActionError: () => void;
   refreshDashboard: () => Promise<void>;
   loadIncidentDetail: (incidentId: string) => Promise<IncidentDetailResponse | null>;
+  refreshIncidentMemories: (
+    incidentId: string,
+    refresh?: boolean,
+  ) => Promise<IncidentMemoriesResponse | null>;
   createIncident: (
     payload: Omit<CreateIncidentRequest, "organization_id">,
+    options?: { idempotencyKey?: string },
   ) => Promise<IncidentDetailResponse | null>;
   runAnalysis: (
     incidentId: string,

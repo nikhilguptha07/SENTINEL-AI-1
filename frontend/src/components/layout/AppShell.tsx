@@ -68,6 +68,7 @@ export function AppShell({ children }: { children: ReactNode }) {
     activePage,
     setActivePage,
     dataOrigin,
+    statusBanner,
     user,
     signOut,
     actionError,
@@ -283,6 +284,12 @@ export function AppShell({ children }: { children: ReactNode }) {
         </header>
 
         <main className="mx-auto w-full max-w-[1440px] flex-1 space-y-5 p-4 sm:p-6">
+          {statusBanner ? (
+            <Alert variant="warning" title="Offline / Demo Fallback Active">
+              {statusBanner}
+            </Alert>
+          ) : null}
+
           {actionError ? (
             <Alert variant="error" title="Operation Notice">
               <div className="flex items-center justify-between gap-4">

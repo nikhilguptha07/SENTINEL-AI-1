@@ -579,3 +579,17 @@ def test_no_privileged_keys_exposed_in_frontend_and_tracked_files_secret_clean()
             cleaned = "\n".join(lines_to_check)
             for key_name in forbidden_env_names:
                 assert key_name not in cleaned, f"Forbidden server key reference {key_name} found in {path}"
+
+
+def test_proposed_0004_retention_jobs_column_grants_hide_claim_tokens() -> None:
+    p4_path = REPO_ROOT / "database" / "policies" / "0004_feedback_retention_jobs_column_grants.sql"
+    assert p4_path.is_file(), "Expected 0004 column grant hardening proposal SQL"
+    sql = p4_path.read_text(encoding="utf-8").lower()
+    assert "revoke select on table public.feedback_retention_jobs from authenticated;" in sql
+    grant_block = _extract_sql_block(
+        sql, r"grant select\s*\([^)]+\)\s*on table public\.feedback_retention_jobs to authenticated;"
+    )
+    for sensitive_col in ("claim_token", "claimed_by_worker", "lease_expires_at"):
+        assert re.search(rf"\b{sensitive_col}\b", grant_block) is None
+    for public_col in ("id", "organization_id", "incident_id", "feedback_id", "status", "attempt_count"):
+        assert re.search(rf"\b{public_col}\b", grant_block) is not None

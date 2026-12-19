@@ -129,7 +129,7 @@ export function IncidentAnalysisPage() {
                   #{shortId(detail.incident_id)}
                 </span>
                 <div className="flex items-center gap-1.5">
-                  <SeverityBadge severity={detail.classified_severity ?? detail.reported_severity} />
+                  <SeverityBadge severity={detail.classified_severity ?? detail.reported_severity ?? "medium"} />
                   <StatusBadge status={detail.status} />
                 </div>
               </div>
@@ -157,7 +157,9 @@ export function IncidentAnalysisPage() {
                         className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-secondary)] px-2.5 py-1.5"
                       >
                         <p className="font-mono text-[10px] text-muted">{k}</p>
-                        <p className="truncate font-mono text-xs text-primary">{v}</p>
+                        <p className="truncate font-mono text-xs text-primary">
+                          {typeof v === "object" && v !== null ? JSON.stringify(v) : String(v ?? "—")}
+                        </p>
                       </div>
                     ))}
                   </div>
@@ -181,9 +183,26 @@ export function IncidentAnalysisPage() {
                   Synthesis & Response Actions
                 </CardTitle>
                 {analysis ? (
-                  <Badge variant={analysis.memory_enabled ? "indigo" : "neutral"}>
-                    {analysis.memory_enabled ? "Memory ON" : "Memory OFF"}
-                  </Badge>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge
+                      variant={
+                        analysis.analysis_status === "failed"
+                          ? "rose"
+                          : analysis.analysis_status === "degraded_no_memory"
+                            ? "amber"
+                            : "emerald"
+                      }
+                    >
+                      {analysis.analysis_status === "failed"
+                        ? "Failed"
+                        : analysis.analysis_status === "degraded_no_memory"
+                          ? "Degraded (No Memory)"
+                          : "Completed"}
+                    </Badge>
+                    <Badge variant={analysis.memory_enabled ? "indigo" : "neutral"}>
+                      {analysis.memory_enabled ? "Memory ON" : "Memory OFF"}
+                    </Badge>
+                  </div>
                 ) : null}
               </div>
               <CardDescription className="text-xs text-secondary">
@@ -200,29 +219,56 @@ export function IncidentAnalysisPage() {
                 />
               ) : (
                 <>
+                  {analysis.analysis_status === "failed" ? (
+                    <Alert variant="error" title="AI Analysis Unavailable">
+                      Automated Groq synthesis could not complete. Only deterministic log
+                      signatures were extracted — no root-cause hypotheses were fabricated.
+                    </Alert>
+                  ) : analysis.analysis_status === "degraded_no_memory" ? (
+                    <Alert variant="warning" title="Degraded Mode — Hindsight Memory Unavailable">
+                      Analysis ran without Hindsight recall/reflect because memory was unavailable.
+                    </Alert>
+                  ) : null}
+
+                  {analysis.warnings.length > 0 ? (
+                    <Alert variant="warning" title="Analysis Warnings">
+                      <ul className="list-disc space-y-1 pl-4">
+                        {analysis.warnings.map((warning, idx) => (
+                          <li key={idx}>{warning}</li>
+                        ))}
+                      </ul>
+                    </Alert>
+                  ) : null}
+
                   <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-secondary)] p-3.5 text-xs leading-relaxed text-primary">
                     {analysis.summary}
                   </div>
 
                   <div className="space-y-2.5">
                     <p className="text-xs font-medium text-secondary">Root-Cause Hypotheses</p>
-                    {analysis.root_cause_hypotheses.map((hyp, idx) => (
-                      <div
-                        key={idx}
-                        className="space-y-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-secondary)] p-3 text-xs"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <Badge variant={hyp.is_verified ? "emerald" : "amber"}>
-                            {hyp.is_verified ? "Verified Precedent" : "Unverified Hypothesis"}
-                          </Badge>
-                          <span className="font-mono text-[11px] text-secondary">
-                            Confidence {formatConfidence(hyp.confidence)}
-                          </span>
+                    {analysis.root_cause_hypotheses.length === 0 ? (
+                      <p className="rounded-lg border border-dashed border-[var(--border-subtle)] p-3 text-xs text-secondary">
+                        No root-cause hypotheses generated for this run.
+                      </p>
+                    ) : (
+                      analysis.root_cause_hypotheses.map((hyp, idx) => (
+                        <div
+                          key={idx}
+                          className="space-y-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-secondary)] p-3 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <Badge variant={hyp.is_verified ? "emerald" : "amber"}>
+                              {hyp.is_verified ? "Verified Precedent" : "Unverified Hypothesis"}
+                            </Badge>
+                            <span className="font-mono text-[11px] text-secondary">
+                              Confidence {formatConfidence(hyp.confidence)}
+                            </span>
+                          </div>
+                          <p className="font-medium text-primary">{hyp.hypothesis}</p>
+                          <p className="text-secondary">{hyp.rationale}</p>
                         </div>
-                        <p className="font-medium text-primary">{hyp.hypothesis}</p>
-                        <p className="text-secondary">{hyp.rationale}</p>
-                      </div>
-                    ))}
+                      ))
+                    )}
                   </div>
 
                   <div className="space-y-2.5 border-t border-[var(--border-subtle)] pt-3">
@@ -233,24 +279,37 @@ export function IncidentAnalysisPage() {
                         <span>Response Queue</span>
                       </Button>
                     </div>
-                    {analysis.recommended_actions.map((step) => (
-                      <div
-                        key={step.step}
-                        className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-secondary)] p-3 text-xs"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-mono text-[11px] text-muted">Step {step.step}</span>
-                          <Badge
-                            variant={step.risk_level === "safe_read_only" ? "cyan" : "amber"}
-                          >
-                            {step.risk_level === "safe_read_only"
-                              ? "Safe Read-Only"
-                              : "Approval Required"}
-                          </Badge>
+                    {analysis.recommended_actions.length === 0 ? (
+                      <p className="rounded-lg border border-dashed border-[var(--border-subtle)] p-3 text-xs text-secondary">
+                        No recommended actions available for this run.
+                      </p>
+                    ) : (
+                      analysis.recommended_actions.map((step) => (
+                        <div
+                          key={step.step}
+                          className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-secondary)] p-3 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-mono text-[11px] text-muted">Step {step.step}</span>
+                            <div className="flex items-center gap-1.5">
+                              <Badge variant="neutral">
+                                {step.source === "hindsight_verified_history"
+                                  ? "Hindsight History"
+                                  : "Groq Reasoning"}
+                              </Badge>
+                              <Badge
+                                variant={step.risk_level === "safe_read_only" ? "cyan" : "amber"}
+                              >
+                                {step.risk_level === "safe_read_only"
+                                  ? "Safe Read-Only"
+                                  : "Approval Required"}
+                              </Badge>
+                            </div>
+                          </div>
+                          <p className="mt-1.5 font-medium text-primary">{step.action}</p>
                         </div>
-                        <p className="mt-1.5 font-medium text-primary">{step.action}</p>
-                      </div>
-                    ))}
+                      ))
+                    )}
                   </div>
                 </>
               )}
@@ -292,6 +351,28 @@ export function IncidentAnalysisPage() {
                   <EvidenceCard key={mem.memory_id} memory={mem} />
                 ))
               )}
+
+              {analysis && analysis.evidence_references.length > 0 ? (
+                <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
+                  <p className="text-xs font-medium text-secondary">
+                    Evidence Citations ({analysis.evidence_references.length})
+                  </p>
+                  {analysis.evidence_references.map((ref, idx) => (
+                    <div
+                      key={`${ref.reference_id}-${idx}`}
+                      className="space-y-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-secondary)] p-2.5 text-[11px]"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <Badge variant="neutral">{ref.type}</Badge>
+                        <span className="font-mono text-[10px] text-muted">
+                          {ref.reference_id}
+                        </span>
+                      </div>
+                      <p className="text-secondary">{ref.excerpt}</p>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
             </CardContent>
           </Card>
         </div>

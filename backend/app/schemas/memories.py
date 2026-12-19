@@ -21,6 +21,11 @@ class MemoryReferenceItem(ContractModel):
     verified: bool
     summary: str | None = None
     created_at: datetime
+    incident_id: UUID | None = None
+    service_name: str | None = None
+    confirmed_root_cause: str | None = None
+    successful_fix: str | None = None
+    failed_fixes: list[str] = Field(default_factory=list)
 
 
 class IncidentMemoriesResponse(ContractModel):
@@ -31,6 +36,8 @@ class IncidentMemoriesResponse(ContractModel):
     items: list[MemoryReferenceItem] = Field(default_factory=list)
     live_recall: list[RecalledMemoryItem] | None = None
     live_reflect: str | None = None
+    live_recall_status: str | None = None
+    live_reflect_status: str | None = None
     warnings: list[str] = Field(default_factory=list)
 
 

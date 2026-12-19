@@ -191,7 +191,6 @@ def _ensure_env_loaded() -> None:
 def _resolve_hindsight_url() -> str:
     return (
         os.environ.get("HINDSIGHT_BASE_URL", "").strip()
-        or os.environ.get("HINDSIGHT_API_URL", "").strip()
         or "https://api.hindsight.vectorize.io"
     ).rstrip("/")
 

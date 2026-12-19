@@ -1,27 +1,106 @@
-import { Brain, CheckCircle2, Lock, ShieldAlert } from "lucide-react";
+import { useState } from "react";
+import { Brain, CheckCircle2, Lock, RefreshCw, ShieldAlert } from "lucide-react";
 import { EmptyState } from "@/components/common/EmptyState";
+import { EvidenceCard } from "@/components/shared/EvidenceCard";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Select } from "@/components/ui/select";
 import { useSentinelStore } from "@/hooks/useSentinelStore";
 import { formatTimestamp, shortId } from "@/lib/utils";
 
-export function MemoryIntelligencePage() {
-  const { user, memoriesByIncident, incidents, setSelectedIncidentId, setActivePage } =
-    useSentinelStore();
+function formatMemoryStatusLabel(status: string | null | undefined): string {
+  if (!status) return "Not requested";
+  switch (status) {
+    case "success":
+      return "Succeeded";
+    case "unavailable":
+      return "Unavailable";
+    case "failed":
+      return "Failed";
+    case "skipped_disabled":
+      return "Skipped (Disabled)";
+    default:
+      return status;
+  }
+}
 
-  const bankId = `sentinel-org-${user?.organizationId ?? "default"}`;
-  const allMemories = Object.values(memoriesByIncident).flat();
-  const verifiedMemories = allMemories.filter((m) => m.verified);
-  const failedFixWarnings = allMemories.flatMap((m) =>
-    (m.failed_fixes ?? []).map((fix) => ({
-      memoryId: m.hindsight_document_id,
-      service: m.service_name ?? "unknown",
-      fix,
-      createdAt: m.created_at,
-    })),
+export function MemoryIntelligencePage() {
+  const {
+    user,
+    memoriesByIncident,
+    memoryBankIdByIncident,
+    liveMemoryByIncident,
+    refreshIncidentMemories,
+    incidents,
+    incidentDetails,
+    metrics,
+    selectedIncidentId,
+    setSelectedIncidentId,
+    setActivePage,
+  } = useSentinelStore();
+
+  const [refreshingLive, setRefreshingLive] = useState(false);
+
+  const bankId =
+    memoryBankIdByIncident[selectedIncidentId] ||
+    (user?.organizationId ? `sentinel-org-${user.organizationId}` : "Unavailable (no organization)");
+  const allMemories = Object.entries(memoriesByIncident).flatMap(([incId, items]) =>
+    items.map((item) => ({ ...item, incident_id: item.incident_id ?? incId })),
   );
+  const loadedVerifiedRetained = allMemories.filter(
+    (m) => m.operation === "retain" && m.verified,
+  );
+  const verifiedRetainedCount = metrics?.verified_memories_retained ?? loadedVerifiedRetained.length;
+  const serviceByIncidentId = new Map(incidents.map((item) => [item.incident_id, item.service_name]));
+  const seenFailedFixKeys = new Set<string>();
+  const retainedFailedFixWarnings = allMemories.flatMap((m) =>
+    (m.failed_fixes ?? []).map((fix) => {
+      const key = `${m.incident_id ?? ""}::${fix.trim().toLowerCase()}`;
+      seenFailedFixKeys.add(key);
+      return {
+        memoryId: m.hindsight_document_id ?? m.memory_reference_id,
+        service: m.service_name ?? serviceByIncidentId.get(m.incident_id ?? "") ?? "unknown",
+        fix,
+        createdAt: m.created_at,
+        sourceLabel: m.operation === "retain" ? "Retained in Hindsight" : "Memory Reference",
+      };
+    }),
+  );
+  const feedbackOnlyFailedFixWarnings = Object.entries(incidentDetails).flatMap(([incId, detail]) =>
+    (detail.feedback_history ?? []).flatMap((fb) =>
+      (fb.failed_fixes ?? []).flatMap((fix) => {
+        const key = `${incId}::${fix.trim().toLowerCase()}`;
+        if (seenFailedFixKeys.has(key)) return [];
+        seenFailedFixKeys.add(key);
+        return [
+          {
+            memoryId: fb.memory_reference_id ?? fb.feedback_id.slice(0, 8),
+            service: detail.service_name,
+            fix,
+            createdAt: fb.created_at,
+            sourceLabel:
+              fb.retained_in_memory ?? fb.memory_retained
+                ? "Persisted Feedback (Retained)"
+                : "Persisted Feedback Only (Not Retained)",
+          },
+        ];
+      }),
+    ),
+  );
+  const failedFixWarnings = [...retainedFailedFixWarnings, ...feedbackOnlyFailedFixWarnings];
+  const liveTrace = selectedIncidentId ? liveMemoryByIncident[selectedIncidentId] : undefined;
+
+  const handleLiveRefresh = async () => {
+    if (!selectedIncidentId || refreshingLive) return;
+    setRefreshingLive(true);
+    try {
+      await refreshIncidentMemories(selectedIncidentId, true);
+    } finally {
+      setRefreshingLive(false);
+    }
+  };
 
   return (
     <div className="space-y-5">
@@ -46,9 +125,13 @@ export function MemoryIntelligencePage() {
         <Card className="border-[var(--border-subtle)] bg-[var(--bg-surface)]">
           <CardContent className="pt-5">
             <p className="text-xs text-secondary">Verified Retained Memories</p>
-            <p className="mt-2 font-display text-2xl font-bold text-emerald-400">{verifiedMemories.length}</p>
+            <p className="mt-2 font-display text-2xl font-bold text-emerald-400">
+              {verifiedRetainedCount}
+            </p>
             <p className="mt-1 text-[11px] text-secondary">
-              Confirmed root causes & successful fixes
+              {metrics
+                ? "Organization total (confirmed root causes & fixes)"
+                : "Loaded incidents only (confirmed root causes & fixes)"}
             </p>
           </CardContent>
         </Card>
@@ -56,7 +139,9 @@ export function MemoryIntelligencePage() {
         <Card className="border-[var(--border-subtle)] bg-[var(--bg-surface)]">
           <CardContent className="pt-5">
             <p className="text-xs text-secondary">Failed Fix Warnings Captured</p>
-            <p className="mt-2 font-display text-2xl font-bold text-amber-400">{failedFixWarnings.length}</p>
+            <p className="mt-2 font-display text-2xl font-bold text-amber-400">
+              {failedFixWarnings.length}
+            </p>
             <p className="mt-1 text-[11px] text-secondary">
               Ineffective mitigations flagged to avoid repeating
             </p>
@@ -64,13 +149,107 @@ export function MemoryIntelligencePage() {
         </Card>
       </div>
 
+      {/* Live Hindsight RECALL / REFLECT Probe */}
+      <Card className="border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+        <CardHeader className="flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+          <div className="flex-1 space-y-1.5">
+            <CardTitle className="text-base">Live Hindsight Recall & Reflect Trace</CardTitle>
+            <CardDescription>
+              Queries `GET /api/v1/incidents/&#123;id&#125;/memories?refresh=true` against the active
+              organization bank
+            </CardDescription>
+            <Select
+              id="memory-incident-select"
+              value={selectedIncidentId}
+              onChange={(e) => setSelectedIncidentId(e.target.value)}
+              aria-label="Select incident for live memory recall"
+            >
+              {incidents.map((item) => (
+                <option key={item.incident_id} value={item.incident_id}>
+                  [{item.status.toUpperCase()}] {item.service_name} — {item.title}
+                </option>
+              ))}
+            </Select>
+          </div>
+          <Button
+            size="sm"
+            variant="teal"
+            disabled={!selectedIncidentId || refreshingLive}
+            onClick={() => void handleLiveRefresh()}
+          >
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{refreshingLive ? "Querying Hindsight..." : "Run Live Recall & Reflect"}</span>
+          </Button>
+        </CardHeader>
+        {liveTrace ? (
+          <CardContent className="space-y-3 border-t border-[var(--border-subtle)] pt-4">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <Badge
+                variant={
+                  liveTrace.live_recall_status === "success"
+                    ? "emerald"
+                    : liveTrace.live_recall_status
+                      ? "amber"
+                      : "neutral"
+                }
+              >
+                RECALL: {formatMemoryStatusLabel(liveTrace.live_recall_status)}
+              </Badge>
+              <Badge
+                variant={
+                  liveTrace.live_reflect_status === "success"
+                    ? "emerald"
+                    : liveTrace.live_reflect_status
+                      ? "amber"
+                      : "neutral"
+                }
+              >
+                REFLECT: {formatMemoryStatusLabel(liveTrace.live_reflect_status)}
+              </Badge>
+            </div>
+
+            {liveTrace.warnings && liveTrace.warnings.length > 0 ? (
+              <Alert variant="warning" title="Memory Operation Warnings">
+                <ul className="list-disc space-y-0.5 pl-4">
+                  {liveTrace.warnings.map((w, idx) => (
+                    <li key={idx}>{w}</li>
+                  ))}
+                </ul>
+              </Alert>
+            ) : null}
+
+            {liveTrace.live_reflect ? (
+              <div className="rounded-lg border border-accent/35 bg-accent/10 p-3 text-xs text-primary">
+                <p className="font-mono text-[10px] uppercase tracking-wider text-accent">
+                  Hindsight Reflect Synthesis
+                </p>
+                <p className="mt-1">{liveTrace.live_reflect}</p>
+              </div>
+            ) : null}
+
+            {liveTrace.live_recall && liveTrace.live_recall.length > 0 ? (
+              <div className="space-y-2">
+                {liveTrace.live_recall.map((rec) => (
+                  <EvidenceCard key={rec.memory_id} memory={rec} />
+                ))}
+              </div>
+            ) : liveTrace.live_recall_status === "success" ? (
+              <p className="text-xs text-secondary">
+                Live recall completed cleanly and returned 0 matching records for this incident.
+              </p>
+            ) : null}
+          </CardContent>
+        ) : null}
+      </Card>
+
       <div className="grid gap-5 lg:grid-cols-12">
         <Card className="lg:col-span-7">
           <CardHeader className="flex-row items-center justify-between space-y-0">
             <div>
-              <CardTitle>Retained Memory Evidence Timeline</CardTitle>
+              <CardTitle>Memory Operations Audit Timeline</CardTitle>
               <CardDescription>
-                Structured memories retained after verified engineer feedback
+                Persisted retain, recall, and reflect references (distinguishing verified vs
+                unverified records)
               </CardDescription>
             </div>
             <Button size="sm" variant="teal" onClick={() => setActivePage("feedback")}>
@@ -81,22 +260,28 @@ export function MemoryIntelligencePage() {
             {allMemories.length === 0 ? (
               <EmptyState
                 icon={Brain}
-                title="No retained memory records yet"
-                description="Submit verified engineer feedback on an incident to retain lessons in Hindsight."
+                title="No memory reference records yet"
+                description="Submit verified engineer feedback on an incident or run analysis with Memory ON."
               />
             ) : (
               allMemories.map((mem) => {
                 const parentIncident = incidents.find((i) => i.incident_id === mem.incident_id);
+                const isVerifiedRetain = mem.operation === "retain" && mem.verified;
                 return (
                   <div
                     key={mem.memory_reference_id}
                     className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-secondary)] p-4"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <Badge variant="indigo">{mem.operation.toUpperCase()}</Badge>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge variant={mem.operation === "retain" ? "indigo" : "neutral"}>
+                          {mem.operation.toUpperCase()}
+                        </Badge>
+                        <Badge variant={mem.verified ? "emerald" : "amber"}>
+                          {mem.verified ? "Verified" : "Unverified"}
+                        </Badge>
                         <span className="font-mono text-xs text-accent">
-                          {mem.hindsight_document_id}
+                          {mem.hindsight_document_id ?? shortId(mem.memory_reference_id)}
                         </span>
                       </div>
                       <span className="font-mono text-[11px] text-secondary">
@@ -111,7 +296,7 @@ export function MemoryIntelligencePage() {
                       </p>
                     ) : null}
 
-                    {mem.confirmed_root_cause ? (
+                    {mem.confirmed_root_cause && isVerifiedRetain ? (
                       <div className="mt-2 rounded border border-emerald-500/25 bg-emerald-500/10 p-2.5 text-xs text-emerald-800 dark:text-emerald-100">
                         <span className="font-semibold">Confirmed Root Cause:</span>{" "}
                         {mem.confirmed_root_cause}
@@ -119,12 +304,28 @@ export function MemoryIntelligencePage() {
                     ) : null}
 
                     <div className="mt-2 flex items-start gap-2 text-xs text-primary">
-                      <CheckCircle2
-                        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500"
-                        aria-hidden="true"
-                      />
+                      {isVerifiedRetain ? (
+                        <CheckCircle2
+                          className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <Brain
+                          className="mt-0.5 h-3.5 w-3.5 shrink-0 text-accent"
+                          aria-hidden="true"
+                        />
+                      )}
                       <span>
-                        <strong>Successful Fix:</strong> {mem.successful_fix ?? mem.summary}
+                        <strong>
+                          {isVerifiedRetain
+                            ? "Verified Resolution:"
+                            : mem.operation === "retain"
+                              ? "Unverified Observation:"
+                              : mem.operation === "reflect"
+                                ? "Reflection Insight:"
+                                : "Recall Summary:"}
+                        </strong>{" "}
+                        {mem.successful_fix ?? mem.summary ?? "No summary recorded."}
                       </span>
                     </div>
 
@@ -171,11 +372,15 @@ export function MemoryIntelligencePage() {
                 >
                   <div className="flex items-center justify-between gap-2">
                     <Badge variant="rose">FAILED FIX — AVOID</Badge>
-                    <span className="font-mono text-[11px] text-rose-700 dark:text-rose-200">{item.service}</span>
+                    <span className="font-mono text-[11px] text-rose-700 dark:text-rose-200">
+                      {item.service}
+                    </span>
                   </div>
-                  <p className="mt-2 text-xs leading-relaxed text-rose-800 dark:text-rose-100">{item.fix}</p>
+                  <p className="mt-2 text-xs leading-relaxed text-rose-800 dark:text-rose-100">
+                    {item.fix}
+                  </p>
                   <p className="mt-2 font-mono text-[10px] text-rose-700/80 dark:text-rose-300/70">
-                    Source {item.memoryId} · {formatTimestamp(item.createdAt)}
+                    {item.sourceLabel} · {item.memoryId} · {formatTimestamp(item.createdAt)}
                   </p>
                 </div>
               ))
