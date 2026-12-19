@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
+import logging
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from postgrest.exceptions import APIError
 
 from backend.app.api.deps import get_memory_adapter, get_repository
 from backend.app.core.config import Settings, get_settings
 from backend.app.core.errors import AppError
+from backend.app.core.logging import get_audit_logger
 from backend.app.core.security import AuthenticatedUser, get_current_user
 from backend.app.main import create_app
 from backend.app.repositories.memory_repo import InMemoryIncidentRepository
@@ -197,6 +201,219 @@ def test_supabase_save_analysis_empty_insert_raises_503() -> None:
         repo.save_analysis(org_id, analysis, user_id=user_id)
     assert exc.value.status_code == 503
     assert exc.value.code == "DATABASE_ERROR"
+    assert exc.value.message == "Incident analysis persistence returned no record."
+
+
+def _make_save_analysis_fixture(
+    *,
+    insert_error: Exception | None = None,
+    return_empty: bool = False,
+) -> tuple[SupabaseIncidentRepository, UUID, UUID, UUID, list[dict]]:
+    org_id = UUID("550e8400-e29b-41d4-a716-446655440000")
+    user_id = UUID("11111111-2222-3333-4444-555555555555")
+    inc_id = uuid4()
+    captured_payloads: list[dict] = []
+
+    class _FakeQuery:
+        def __init__(self, table_name: str) -> None:
+            self._table = table_name
+            self._insert_payload: dict | None = None
+
+        def select(self, *_args, **_kwargs):
+            return self
+
+        def eq(self, *_args, **_kwargs):
+            return self
+
+        def in_(self, *_args, **_kwargs):
+            return self
+
+        def limit(self, *_args, **_kwargs):
+            return self
+
+        def insert(self, payload: dict, *_args, **_kwargs):
+            self._insert_payload = payload
+            captured_payloads.append(payload)
+            return self
+
+        def execute(self):
+            if self._table == "organization_members":
+                return type("Res", (), {"data": [{"role": "member"}]})()
+            if self._table == "incidents":
+                return type(
+                    "Res",
+                    (),
+                    {
+                        "data": [
+                            {
+                                "id": str(inc_id),
+                                "organization_id": str(org_id),
+                                "created_by": str(user_id),
+                                "title": "DB pool timeout",
+                                "service_name": "payment-service",
+                                "environment": "production",
+                                "description": "Checkout failing with 503 errors.",
+                                "error_logs": "ERROR HikariPool timeout",
+                                "reported_severity": "high",
+                                "classified_severity": None,
+                                "status": "open",
+                                "metadata": {},
+                                "created_at": "2026-12-16T05:30:00Z",
+                                "updated_at": "2026-12-16T05:30:00Z",
+                            }
+                        ]
+                    },
+                )()
+            if self._table == "incident_analyses":
+                if insert_error is not None:
+                    raise insert_error
+                if return_empty:
+                    return type("Res", (), {"data": []})()
+                assert self._insert_payload is not None
+                return type("Res", (), {"data": [dict(self._insert_payload)]})()
+            raise AssertionError(f"Unexpected table access: {self._table}")
+
+    class _FakeClient:
+        def table(self, name: str) -> _FakeQuery:
+            return _FakeQuery(name)
+
+    repo = SupabaseIncidentRepository(
+        settings=Settings(
+            _env_file=None,  # type: ignore[call-arg]
+            SUPABASE_URL="https://proj.supabase.co",
+            SUPABASE_SERVICE_ROLE_KEY="dummy-svc-key",
+        ),
+        client=_FakeClient(),
+    )
+    return repo, org_id, user_id, inc_id, captured_payloads
+
+
+def test_supabase_save_analysis_success_returns_persisted_analysis() -> None:
+    repo, org_id, user_id, inc_id, captured = _make_save_analysis_fixture()
+    analysis_id = uuid4()
+    created_at = datetime(2026, 12, 19, 14, 0, tzinfo=timezone.utc)
+    analysis = AnalysisResponse(
+        analysis_id=analysis_id,
+        incident_id=inc_id,
+        severity=Severity.HIGH,
+        summary="Pool exhaustion detected on checkout service.",
+        memory_enabled=True,
+        analysis_status=AnalysisStatus.DEGRADED_NO_MEMORY,
+        warnings=["Memory unavailable."],
+        model_used="openai/gpt-oss-120b",
+        created_at=created_at,
+    )
+
+    saved = repo.save_analysis(org_id, analysis, user_id=user_id)
+
+    assert len(captured) == 1
+    row = captured[0]
+    assert set(row.keys()) == {
+        "id",
+        "incident_id",
+        "organization_id",
+        "severity",
+        "summary",
+        "root_cause_hypotheses",
+        "recommended_actions",
+        "recalled_memories",
+        "evidence_references",
+        "memory_enabled",
+        "analysis_status",
+        "warnings",
+        "model_used",
+        "created_at",
+    }
+    assert row["id"] == str(analysis_id)
+    assert row["incident_id"] == str(inc_id)
+    assert row["organization_id"] == str(org_id)
+    assert row["severity"] == "high"
+    assert row["analysis_status"] == "degraded_no_memory"
+    assert row["memory_enabled"] is True
+    assert row["model_used"] == "openai/gpt-oss-120b"
+    assert saved.analysis_id == analysis_id
+    assert saved.incident_id == inc_id
+    assert saved.severity == Severity.HIGH.value
+    assert saved.analysis_status == AnalysisStatus.DEGRADED_NO_MEMORY.value
+    assert saved.warnings == ["Memory unavailable."]
+
+
+def test_supabase_save_analysis_serializes_enum_analysis_status() -> None:
+    repo, org_id, user_id, inc_id, captured = _make_save_analysis_fixture()
+    analysis = AnalysisResponse(
+        analysis_id=uuid4(),
+        incident_id=inc_id,
+        severity=Severity.HIGH,
+        summary="Enum serialization check.",
+        memory_enabled=True,
+        analysis_status=AnalysisStatus.COMPLETED,
+        created_at=datetime.now(timezone.utc),
+    ).model_copy(
+        update={
+            "severity": Severity.CRITICAL,
+            "analysis_status": AnalysisStatus.DEGRADED_NO_MEMORY,
+        }
+    )
+
+    saved = repo.save_analysis(org_id, analysis, user_id=user_id)
+
+    assert len(captured) == 1
+    assert captured[0]["severity"] == "critical"
+    assert captured[0]["analysis_status"] == "degraded_no_memory"
+    assert "AnalysisStatus." not in captured[0]["analysis_status"]
+    assert saved.severity == Severity.CRITICAL.value
+    assert saved.analysis_status == AnalysisStatus.DEGRADED_NO_MEMORY.value
+
+
+def test_supabase_save_analysis_logs_structured_pg_api_error() -> None:
+    synthetic_secret = "gsk_" + "synthetic0123456789abcdefghijkl"
+    long_detail = ("constraint context " * 18) + f"token={synthetic_secret} check=chk_analyses_status"
+    pg_error = APIError(
+        {
+            "code": "23514",
+            "message": 'new row for relation "incident_analyses" violates check constraint',
+            "details": long_detail,
+        }
+    )
+    repo, org_id, user_id, inc_id, _captured = _make_save_analysis_fixture(insert_error=pg_error)
+    analysis = AnalysisResponse(
+        analysis_id=uuid4(),
+        incident_id=inc_id,
+        severity=Severity.HIGH,
+        summary="PG APIError logging check.",
+        memory_enabled=False,
+        analysis_status=AnalysisStatus.COMPLETED,
+        created_at=datetime.now(timezone.utc),
+    )
+
+    records: list[str] = []
+
+    class _CaptureHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record.getMessage())
+
+    audit_logger = get_audit_logger()
+    handler = _CaptureHandler()
+    audit_logger.addHandler(handler)
+    try:
+        with pytest.raises(AppError) as exc:
+            repo.save_analysis(org_id, analysis, user_id=user_id)
+    finally:
+        audit_logger.removeHandler(handler)
+
+    assert exc.value.status_code == 503
+    assert exc.value.code == "DATABASE_ERROR"
+    assert exc.value.message == "Failed to persist incident analysis."
+
+    assert len(records) == 1
+    payload = json.loads(records[0])
+    assert payload["event"] == "database.error"
+    assert payload["operation"] == "save_analysis"
+    assert payload["error_type"] == "APIError"
+    assert payload["error_code"] == "23514"
+    assert "violates check constraint" in payload["error_message"]
+    assert "chk_analyses_status" in payload["error_message"]
+    assert synthetic_secret not in records[0]
 
 
 def test_hindsight_adapter_close_ownership_semantics(monkeypatch: pytest.MonkeyPatch) -> None:

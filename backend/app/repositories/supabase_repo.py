@@ -674,7 +674,7 @@ class SupabaseIncidentRepository:
                 item.model_dump(mode="json") for item in safe_analysis.evidence_references
             ],
             "memory_enabled": safe_analysis.memory_enabled,
-            "analysis_status": str(safe_analysis.analysis_status),
+            "analysis_status": str(getattr(safe_analysis.analysis_status, "value", safe_analysis.analysis_status)),
             "warnings": safe_analysis.warnings,
             "model_used": safe_analysis.model_used,
             "created_at": safe_analysis.created_at.isoformat()
@@ -693,7 +693,14 @@ class SupabaseIncidentRepository:
         except AppError:
             raise
         except Exception as exc:
-            log_audit_event("database.error", operation="save_analysis", error_type=type(exc).__name__, error=str(exc))
+            err_code, err_msg = self._extract_pg_error_info(exc)
+            log_audit_event(
+                "database.error",
+                operation="save_analysis",
+                error_type=type(exc).__name__,
+                error_code=err_code or None,
+                error_message=err_msg,
+            )
             raise AppError(503, "DATABASE_ERROR", "Failed to persist incident analysis.") from None
 
     def get_latest_analysis(
