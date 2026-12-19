@@ -69,6 +69,13 @@ export function FeedbackPage() {
     if (!selectedIncidentId || submittingRef.current || actionLoading) return;
 
     const requestedRetain = retainInMemory;
+    const pendingFailedFix = failedFixInput.trim();
+    const submittedFailedFixes =
+      pendingFailedFix &&
+      !failedFixes.some((item) => item.trim().toLowerCase() === pendingFailedFix.toLowerCase())
+        ? [...failedFixes, pendingFailedFix]
+        : failedFixes;
+
     submittingRef.current = true;
     try {
       const result = await submitFeedback(selectedIncidentId, {
@@ -76,7 +83,7 @@ export function FeedbackPage() {
         outcome,
         confirmed_root_cause: confirmedRootCause.trim() || undefined,
         successful_fix: successfulFix.trim() || undefined,
-        failed_fixes: failedFixes,
+        failed_fixes: submittedFailedFixes,
         recommendation_helpful: helpful,
         engineer_notes: engineerNotes.trim() || undefined,
         retain_in_memory: requestedRetain,
@@ -86,6 +93,7 @@ export function FeedbackPage() {
         setSubmittedResult({ response: result, requestedRetain });
         setConfirmedRootCause("");
         setSuccessfulFix("");
+        setFailedFixInput("");
         setFailedFixes([]);
         setEngineerNotes("");
       }
@@ -224,6 +232,12 @@ export function FeedbackPage() {
                   placeholder="e.g., Restarting pods only masked 503s for 4 minutes..."
                   value={failedFixInput}
                   onChange={(e) => setFailedFixInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      addFailedFix();
+                    }
+                  }}
                 />
                 <Button type="button" variant="secondary" onClick={addFailedFix}>
                   <Plus className="h-4 w-4" aria-hidden="true" />

@@ -460,14 +460,20 @@ class IncidentAgentService:
 
     @staticmethod
     def _matches_feedback(existing: Any, payload: FeedbackCreateRequest) -> bool:
+        def _norm(value: str | None) -> str | None:
+            return (value or "").strip() or None
+
+        def _norm_list(items: list[str] | None) -> list[str]:
+            return [item.strip() for item in (items or []) if item and item.strip()]
+
         return (
             existing.analysis_id == payload.analysis_id
             and _enum_val(existing.outcome) == _enum_val(payload.outcome)
-            and (existing.confirmed_root_cause or None) == (payload.confirmed_root_cause or None)
-            and (existing.successful_fix or None) == (payload.successful_fix or None)
-            and list(existing.failed_fixes or []) == list(payload.failed_fixes or [])
+            and _norm(existing.confirmed_root_cause) == _norm(payload.confirmed_root_cause)
+            and _norm(existing.successful_fix) == _norm(payload.successful_fix)
+            and _norm_list(existing.failed_fixes) == _norm_list(payload.failed_fixes)
             and existing.recommendation_helpful == payload.recommendation_helpful
-            and (existing.engineer_notes or None) == (payload.engineer_notes or None)
+            and _norm(existing.engineer_notes) == _norm(payload.engineer_notes)
         )
 
     def _find_exact_feedback_retain_ref(

@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import {
   Activity,
   Brain,
@@ -39,12 +39,30 @@ export function IncidentAnalysisPage() {
 
   const detail = incidentDetails[selectedIncidentId];
   const analysis = detail?.latest_analysis ?? null;
+  const submittingRef = useRef(false);
 
   useEffect(() => {
     if (selectedIncidentId && !detail) {
       void loadIncidentDetail(selectedIncidentId);
     }
   }, [detail, loadIncidentDetail, selectedIncidentId]);
+
+  const triggerAnalysis = async (memoryEnabled: boolean) => {
+    if (!selectedIncidentId || submittingRef.current || actionLoading) return;
+    submittingRef.current = true;
+    try {
+      await runAnalysis(
+        selectedIncidentId,
+        buildAnalyzeIncidentPayload({
+          memoryEnabled,
+          includeReflect: memoryEnabled,
+          maxRecalledMemories: 5,
+        }),
+      );
+    } finally {
+      submittingRef.current = false;
+    }
+  };
 
   return (
     <div className="space-y-5">
@@ -72,17 +90,8 @@ export function IncidentAnalysisPage() {
             <Button
               size="sm"
               loading={actionLoading}
-              onClick={() =>
-                selectedIncidentId &&
-                void runAnalysis(
-                  selectedIncidentId,
-                  buildAnalyzeIncidentPayload({
-                    memoryEnabled: true,
-                    includeReflect: true,
-                    maxRecalledMemories: 5,
-                  }),
-                )
-              }
+              disabled={!selectedIncidentId || actionLoading}
+              onClick={() => void triggerAnalysis(true)}
             >
               <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Analyze with Hindsight ON</span>
@@ -92,15 +101,8 @@ export function IncidentAnalysisPage() {
               size="sm"
               variant="outline"
               loading={actionLoading}
-              onClick={() =>
-                selectedIncidentId &&
-                void runAnalysis(
-                  selectedIncidentId,
-                  buildAnalyzeIncidentPayload({
-                    memoryEnabled: false,
-                  }),
-                )
-              }
+              disabled={!selectedIncidentId || actionLoading}
+              onClick={() => void triggerAnalysis(false)}
             >
               <span>Run Stateless (OFF)</span>
             </Button>
@@ -207,6 +209,9 @@ export function IncidentAnalysisPage() {
               </div>
               <CardDescription className="text-xs text-secondary">
                 AI hypotheses stay labeled until verified by an engineer
+                {analysis?.analysis_status && analysis.analysis_status !== "failed" && analysis.model_used
+                  ? ` · Model: ${analysis.model_used}`
+                  : ""}
               </CardDescription>
             </CardHeader>
 
