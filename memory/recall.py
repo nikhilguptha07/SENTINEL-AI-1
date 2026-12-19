@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -175,6 +177,39 @@ def _postprocess_recalled_items(
     return records[: query.max_results]
 
 
+def _is_missing_bank_error(exc: Exception, bank_id: str) -> bool:
+    """Return True strictly for Hindsight 404 errors stating ``bank_id`` does not exist."""
+    if getattr(exc, "status", None) != 404 or not bank_id:
+        return False
+
+    raw = getattr(exc, "data", None) or getattr(exc, "body", None)
+    if raw is None:
+        raw = str(exc)
+
+    detail = ""
+    if isinstance(raw, dict):
+        detail = str(raw.get("detail") or "").strip()
+    else:
+        if isinstance(raw, (bytes, bytearray)):
+            text = raw.decode("utf-8", errors="replace").strip()
+        else:
+            text = str(raw).strip()
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError):
+            detail = text
+        else:
+            detail = str(parsed.get("detail") or "").strip() if isinstance(parsed, dict) else ""
+
+    if not detail:
+        return False
+
+    pattern = re.compile(
+        rf"(?i)^bank\s+(['\"])(?-i:{re.escape(bank_id)})\1\s+not\s+found\.?$"
+    )
+    return bool(pattern.fullmatch(detail))
+
+
 def recall_similar_incidents(
     query: RecallQuery,
     client: HindsightMemoryClient | None = None,
@@ -218,6 +253,17 @@ def recall_similar_incidents(
                 memories=memories,
             )
         except Exception as exc:
+            if _is_missing_bank_error(exc, bank_id):
+                logger.info("Hindsight bank not initialized yet (bank_id=%s); returning empty recall.", bank_id)
+                return RecallResult(
+                    status=MemoryOperationStatus.SUCCESS,
+                    bank_id=bank_id,
+                    memories=[],
+                    warnings=[
+                        f"No Hindsight memories exist yet for bank '{bank_id}' "
+                        "(bank is initialized on first verified feedback retention)."
+                    ],
+                )
             err = sanitize_provider_error(exc, memory_client.api_key)
             logger.warning("Hindsight recall failed (bank_id=%s): %s", bank_id, err)
             return RecallResult(
@@ -269,6 +315,20 @@ async def arecall_similar_incidents(
                 memories=memories,
             )
         except Exception as exc:
+            if _is_missing_bank_error(exc, bank_id):
+                logger.info(
+                    "Hindsight bank not initialized yet on async recall (bank_id=%s); returning empty recall.",
+                    bank_id,
+                )
+                return RecallResult(
+                    status=MemoryOperationStatus.SUCCESS,
+                    bank_id=bank_id,
+                    memories=[],
+                    warnings=[
+                        f"No Hindsight memories exist yet for bank '{bank_id}' "
+                        "(bank is initialized on first verified feedback retention)."
+                    ],
+                )
             err = sanitize_provider_error(exc, memory_client.api_key)
             logger.warning("Hindsight async recall failed (bank_id=%s): %s", bank_id, err)
             return RecallResult(

@@ -758,3 +758,87 @@ def test_conflicting_epistemic_tags_and_recall_fail_closed_and_mitigated_unverif
         successful_fix="Scaled replicas",
     )
     assert is_verified_resolution(mitigated_payload) is False
+
+
+class _FakeHttpError(Exception):
+    def __init__(self, status: int, body: str, reason: str = "") -> None:
+        super().__init__(body)
+        self.status = status
+        self.reason = reason
+        self.body = body
+
+
+def test_recall_treats_missing_target_bank_404_as_empty_success_not_unavailable() -> None:
+    org_id = "0233cff7-dd38-4f85-9650-30622916e9f9"
+    bank_id = f"sentinel-org-{org_id}"
+    mock_sdk = MagicMock()
+    mock_sdk.recall.side_effect = _FakeHttpError(
+        404,
+        json.dumps({"detail": f"Bank '{bank_id}' not found"}),
+        reason="Not Found",
+    )
+    client = _make_configured_client(mock_sdk)
+
+    res = recall_similar_incidents(
+        RecallQuery(organization_id=org_id, query="HTTP 503 timeout", memory_enabled=True),
+        client=client,
+    )
+    assert res.status == MemoryOperationStatus.SUCCESS
+    assert res.bank_id == bank_id
+    assert res.memories == []
+    assert any("not initialized" in w.lower() or "no hindsight memories exist yet" in w.lower() for w in res.warnings)
+
+
+@pytest.mark.asyncio
+async def test_async_recall_treats_missing_target_bank_404_as_empty_success() -> None:
+    org_id = "0233cff7-dd38-4f85-9650-30622916e9f9"
+    bank_id = f"sentinel-org-{org_id}"
+    mock_sdk = MagicMock()
+    mock_sdk.arecall = AsyncMock(
+        side_effect=_FakeHttpError(
+            404,
+            json.dumps({"detail": f"Bank '{bank_id}' not found"}),
+            reason="Not Found",
+        )
+    )
+    client = _make_configured_client(mock_sdk)
+
+    res = await arecall_similar_incidents(
+        RecallQuery(organization_id=org_id, query="HTTP 503 timeout", memory_enabled=True),
+        client=client,
+    )
+    assert res.status == MemoryOperationStatus.SUCCESS
+    assert res.bank_id == bank_id
+    assert res.memories == []
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (404, "<html>Not Found</html>"),
+        (404, '{"detail":"Bank \'sentinel-org-other-tenant\' not found"}'),
+        (404, '{"detail":"Bank \'sentinel-org-0233cff7-dd38-4f85-9650-30622916e9f9-extra\' not found"}'),
+        (404, '{"detail":"Bank \'SENTINEL-ORG-0233CFF7-DD38-4F85-9650-30622916E9F9\' not found"}'),
+        (404, '{"detail":"Document not found in bank \'sentinel-org-0233cff7-dd38-4f85-9650-30622916e9f9\'"}'),
+        (404, '{"error":"Bank \'sentinel-org-0233cff7-dd38-4f85-9650-30622916e9f9\' not found"}'),
+        (401, '{"detail":"Invalid API key"}'),
+        (403, '{"detail":"Forbidden"}'),
+        (503, '{"detail":"Service unavailable"}'),
+    ],
+)
+def test_recall_keeps_non_matching_404_and_auth_or_outage_errors_unavailable(
+    status: int,
+    body: str,
+) -> None:
+    org_id = "0233cff7-dd38-4f85-9650-30622916e9f9"
+    mock_sdk = MagicMock()
+    mock_sdk.recall.side_effect = _FakeHttpError(status, body)
+    client = _make_configured_client(mock_sdk)
+
+    res = recall_similar_incidents(
+        RecallQuery(organization_id=org_id, query="HTTP 503 timeout", memory_enabled=True),
+        client=client,
+    )
+    assert res.status == MemoryOperationStatus.UNAVAILABLE
+    assert res.memories == []
+    assert any("failed gracefully" in w.lower() for w in res.warnings)
