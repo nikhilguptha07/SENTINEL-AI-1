@@ -295,64 +295,117 @@ function roleRank(role: string | null | undefined): number {
   return 0;
 }
 
-export async function resolveUserOrganizationFromSupabase(
-  client: NonNullable<ReturnType<typeof getSupabaseClient>>,
-  userId?: string,
-): Promise<ResolvedSupabaseOrganization | null> {
-  if (typeof client.from !== "function") {
-    return null;
+export interface OrganizationResolutionResult {
+  status: "resolved" | "missing_membership" | "lookup_error";
+  organization: ResolvedSupabaseOrganization | null;
+  errorMessage: string | null;
+}
+
+function isEmbedSchemaError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const record = error as { code?: unknown; message?: unknown; details?: unknown };
+  const haystack = [record.code, record.message, record.details]
+    .filter((v): v is string => typeof v === "string")
+    .join(" ")
+    .toLowerCase();
+  if (haystack.includes("rls") || haystack.includes("42501") || haystack.includes("permission denied")) {
+    return false;
   }
-  try {
-    const collected: MembershipQueryRow[] = [];
-    let completedAllPages = false;
-    for (let page = 0; page < MAX_ORG_PAGES; page += 1) {
-      let query = client
-        .from("organization_members")
-        .select("organization_id, role, organizations(id, name, is_demo)") as unknown as {
-          eq?: (column: string, value: string) => unknown;
-          order?: (column: string, opts: { ascending: boolean }) => unknown;
-          range?: (from: number, to: number) => Promise<{ data: unknown; error: unknown }>;
-          limit?: (count: number) => Promise<{ data: unknown; error: unknown }>;
-        };
-      if (userId && typeof query.eq === "function") {
-        query = query.eq("user_id", userId) as typeof query;
-      }
-      if (typeof query.order === "function") {
-        query = query.order("organization_id", { ascending: true }) as typeof query;
-      }
+  return (
+    haystack.includes("pgrst200") ||
+    haystack.includes("42703") ||
+    haystack.includes("relationship") ||
+    haystack.includes("is_demo") ||
+    haystack.includes("organizations")
+  );
+}
 
-      const supportsPaging = typeof query.range === "function";
-      const response = supportsPaging
-        ? await query.range!(page * ORG_PAGE_SIZE, (page + 1) * ORG_PAGE_SIZE - 1)
-        : typeof query.limit === "function"
-          ? await query.limit(ORG_PAGE_SIZE)
-          : { data: null, error: new Error("Query builder missing range/limit") };
-
-      if (response.error || !Array.isArray(response.data)) {
-        console.warn(
-          "[sentinel-auth] Failed to load complete organization memberships; failing closed.",
-        );
-        return null;
-      }
-      collected.push(...(response.data as MembershipQueryRow[]));
-      if (!supportsPaging || response.data.length < ORG_PAGE_SIZE) {
-        completedAllPages = true;
-        break;
-      }
+async function queryMembershipRows(
+  client: NonNullable<ReturnType<typeof getSupabaseClient>>,
+  selectClause: string,
+  userId?: string,
+): Promise<{ rows: MembershipQueryRow[] | null; error: unknown }> {
+  const collected: MembershipQueryRow[] = [];
+  for (let page = 0; page < MAX_ORG_PAGES; page += 1) {
+    let query = client.from("organization_members").select(selectClause) as unknown as {
+      eq?: (column: string, value: string) => unknown;
+      order?: (column: string, opts: { ascending: boolean }) => unknown;
+      range?: (from: number, to: number) => Promise<{ data: unknown; error: unknown }>;
+      limit?: (count: number) => Promise<{ data: unknown; error: unknown }>;
+    };
+    if (userId && typeof query.eq === "function") {
+      query = query.eq("user_id", userId) as typeof query;
+    }
+    if (typeof query.order === "function") {
+      query = query.order("organization_id", { ascending: true }) as typeof query;
     }
 
-    if (!completedAllPages) {
+    const supportsPaging = typeof query.range === "function";
+    const response = supportsPaging
+      ? await query.range!(page * ORG_PAGE_SIZE, (page + 1) * ORG_PAGE_SIZE - 1)
+      : typeof query.limit === "function"
+        ? await query.limit(ORG_PAGE_SIZE)
+        : { data: null, error: new Error("Query builder missing range/limit") };
+
+    if (response.error || !Array.isArray(response.data)) {
+      return { rows: null, error: response.error ?? new Error("Invalid membership response") };
+    }
+    collected.push(...(response.data as MembershipQueryRow[]));
+    if (!supportsPaging || response.data.length < ORG_PAGE_SIZE) {
+      return { rows: collected, error: null };
+    }
+  }
+  return { rows: null, error: new Error("Organization membership pagination exceeded limit") };
+}
+
+export async function resolveUserOrganizationDetailed(
+  client: NonNullable<ReturnType<typeof getSupabaseClient>>,
+  userId?: string,
+): Promise<OrganizationResolutionResult> {
+  if (typeof client.from !== "function") {
+    return {
+      status: "lookup_error",
+      organization: null,
+      errorMessage: "Supabase client cannot query organization memberships.",
+    };
+  }
+  try {
+    let { rows: collected, error } = await queryMembershipRows(
+      client,
+      "organization_id, role, organizations(id, name, is_demo)",
+      userId,
+    );
+    if (error && isEmbedSchemaError(error)) {
+      // Retry without embedded organizations join ONLY on PostgREST schema/relation mismatch.
+      ({ rows: collected, error } = await queryMembershipRows(
+        client,
+        "organization_id, role",
+        userId,
+      ));
+    }
+
+    if (error || !collected) {
       console.warn(
-        "[sentinel-auth] Organization membership pagination exceeded maximum page limit; failing closed.",
+        "[sentinel-auth] Failed to load complete organization memberships; failing closed.",
       );
-      return null;
+      return {
+        status: "lookup_error",
+        organization: null,
+        errorMessage:
+          "Unable to verify organization membership from Supabase. Confirm RLS policies and try again.",
+      };
     }
 
     const rows = collected.filter(
       (row) => typeof row.organization_id === "string" && row.organization_id.trim().length > 0,
     );
     if (rows.length === 0) {
-      return null;
+      return {
+        status: "missing_membership",
+        organization: null,
+        errorMessage:
+          "Your account does not belong to any organization yet. Ask an administrator to add your user to organization_members.",
+      };
     }
 
     const ranked = [...rows].sort((a, b) => {
@@ -369,19 +422,40 @@ export async function resolveUserOrganizationFromSupabase(
     const org = unwrapOrganizationEmbed(chosen.organizations);
     const organizationId = chosen.organization_id?.trim() ?? "";
     if (!organizationId) {
-      return null;
+      return {
+        status: "missing_membership",
+        organization: null,
+        errorMessage:
+          "Your account does not belong to any organization yet. Ask an administrator to add your user to organization_members.",
+      };
     }
 
     return {
-      organizationId,
-      organizationName:
-        typeof org?.name === "string" && org.name.trim() ? org.name.trim() : undefined,
-      isDemo: typeof org?.is_demo === "boolean" ? org.is_demo : undefined,
-      role: typeof chosen.role === "string" ? chosen.role : undefined,
+      status: "resolved",
+      organization: {
+        organizationId,
+        organizationName:
+          typeof org?.name === "string" && org.name.trim() ? org.name.trim() : undefined,
+        isDemo: typeof org?.is_demo === "boolean" ? org.is_demo : undefined,
+        role: typeof chosen.role === "string" ? chosen.role : undefined,
+      },
+      errorMessage: null,
     };
   } catch {
-    return null;
+    return {
+      status: "lookup_error",
+      organization: null,
+      errorMessage: "Unexpected error while loading organization memberships.",
+    };
   }
+}
+
+export async function resolveUserOrganizationFromSupabase(
+  client: NonNullable<ReturnType<typeof getSupabaseClient>>,
+  userId?: string,
+): Promise<ResolvedSupabaseOrganization | null> {
+  const result = await resolveUserOrganizationDetailed(client, userId);
+  return result.organization;
 }
 
 export function sessionToProfile(session: Session): AuthUserProfile {

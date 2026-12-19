@@ -34,6 +34,7 @@ import { useSentinelStore } from "@/hooks/useSentinelStore";
 import { buildAnalyzeIncidentPayload } from "@/services/sentinelService";
 import { selectLatestFeedback } from "@/hooks/sentinelCacheUtils";
 import { formatTimestamp, shortId } from "@/lib/utils";
+import type { ConversationTurn, EnvironmentName, MessageProcessResponse } from "@/types/api";
 
 export function LiveMonitoringPage() {
   const { incidents, dataOrigin, refreshDashboard, loadingData, setSelectedIncidentId, setActivePage } =
@@ -100,18 +101,35 @@ export function LiveMonitoringPage() {
 
 export function AiAnalystPage() {
   const {
+    user,
+    orgContextStatus,
+    orgContextMessage,
+    hindsightBankId,
     incidents,
     incidentDetails,
     selectedIncidentId,
     setSelectedIncidentId,
     loadIncidentDetail,
     runAnalysis,
+    processUserMessage,
     actionLoading,
     setActivePage,
   } = useSentinelStore();
 
+  const [intakeMessage, setIntakeMessage] = useState("");
+  const [intakeService, setIntakeService] = useState("");
+  const [intakeEnvironment, setIntakeEnvironment] = useState<EnvironmentName>("production");
+  const [intakeLogs, setIntakeLogs] = useState("");
+  const [attachSelectedIncident, setAttachSelectedIncident] = useState(false);
+  const [intakeResult, setIntakeResult] = useState<MessageProcessResponse | null>(null);
+  const [conversation, setConversation] = useState<ConversationTurn[]>([]);
+  const [intakeError, setIntakeError] = useState<string | null>(null);
+  const intakeSubmittingRef = useRef(false);
+  const intakeIdemRef = useRef<{ fingerprint: string; key: string } | null>(null);
+
   const detail = incidentDetails[selectedIncidentId];
-  const analysis = detail?.latest_analysis ?? null;
+  const analysis = intakeResult?.analysis ?? detail?.latest_analysis ?? null;
+  const missingOrgMembership = orgContextStatus === "missing_membership";
 
   useEffect(() => {
     if (selectedIncidentId && !detail) {
@@ -119,19 +137,89 @@ export function AiAnalystPage() {
     }
   }, [detail, loadIncidentDetail, selectedIncidentId]);
 
+  const handleSubmitMessage = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (intakeSubmittingRef.current || actionLoading || missingOrgMembership) return;
+    const trimmed = intakeMessage.trim();
+    if (!trimmed) {
+      setIntakeError("Enter a message, question, alert, or incident description first.");
+      return;
+    }
+    setIntakeError(null);
+    const payload = {
+      message: trimmed,
+      incident_id: attachSelectedIncident && selectedIncidentId ? selectedIncidentId : undefined,
+      service_name: intakeService.trim() || undefined,
+      environment: intakeEnvironment,
+      error_logs: intakeLogs.trim() || undefined,
+      memory_enabled: true,
+      include_reflect: true,
+      conversation_history: conversation.slice(-8),
+    };
+    const fingerprint = JSON.stringify(payload);
+    if (!intakeIdemRef.current || intakeIdemRef.current.fingerprint !== fingerprint) {
+      const generatedKey =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? `msg-${crypto.randomUUID()}`
+          : `msg-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      intakeIdemRef.current = { fingerprint, key: generatedKey };
+    }
+
+    intakeSubmittingRef.current = true;
+    try {
+      const result = await processUserMessage(payload, {
+        idempotencyKey: intakeIdemRef.current.key,
+      });
+      if (!result) return;
+      intakeIdemRef.current = null;
+      setIntakeResult(result);
+      setConversation((prev) => [
+        ...prev.slice(-8),
+        { role: "user", content: trimmed.slice(0, 1500) },
+        { role: "assistant", content: result.reply.slice(0, 1500) },
+      ]);
+      setIntakeMessage("");
+      setIntakeLogs("");
+    } finally {
+      intakeSubmittingRef.current = false;
+    }
+  };
+
   return (
     <div className="space-y-5">
+      {missingOrgMembership || orgContextStatus === "lookup_error" ? (
+        <Alert
+          variant="error"
+          title={
+            missingOrgMembership
+              ? "Organization Membership Required"
+              : "Organization Context Unverified"
+          }
+        >
+          {orgContextMessage ??
+            "Your account does not belong to an organization yet. Ask an administrator to add your user to organization_members."}
+        </Alert>
+      ) : null}
+
+      {/* Automatic Message Intake & AI Processing Pipeline */}
       <Card variant="holographic">
         <CardHeader>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <CardTitle className="flex items-center gap-2 text-base">
                 <Bot className="h-4 w-4 text-accent" aria-hidden="true" />
-                <span>SENTINEL AI Analyst Workbench</span>
+                <span>Automatic AI Message Intake & Triage</span>
               </CardTitle>
               <CardDescription>
-                Structured incident diagnosis powered by Groq (`openai/gpt-oss-120b`) + Hindsight
-                Recall & Reflect
+                Every message is automatically classified, scoped to{" "}
+                <code className="font-mono">
+                  {hindsightBankId ||
+                    (user?.organizationId
+                      ? `sentinel-org-${user.organizationId}`
+                      : "no verified bank")}
+                </code>
+                , checked against Hindsight memory, and analyzed with Groq when warranted — no
+                separate Analyze click required.
               </CardDescription>
             </div>
             <Button size="sm" variant="glass" onClick={() => setActivePage("compare")}>
@@ -139,10 +227,169 @@ export function AiAnalystPage() {
             </Button>
           </div>
         </CardHeader>
-        <CardContent className="flex flex-col gap-4 sm:flex-row sm:items-end">
+        <CardContent>
+          <form onSubmit={(e) => void handleSubmitMessage(e)} className="space-y-3">
+            {intakeError ? (
+              <Alert variant="error" title="Message Validation Error">
+                {intakeError}
+              </Alert>
+            ) : null}
+
+            <div className="space-y-1.5">
+              <label htmlFor="ai-intake-message" className="text-xs font-medium text-secondary">
+                Message, alert, threat report, or question
+              </label>
+              <textarea
+                id="ai-intake-message"
+                rows={3}
+                value={intakeMessage}
+                onChange={(e) => setIntakeMessage(e.target.value)}
+                placeholder="e.g., Payment API returning HTTP 503 with HikariPool timeouts since deploy v2.14.3..."
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-canvas/80 px-3 py-2 text-sm text-primary placeholder:text-muted focus:border-accent focus:outline-none"
+              />
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-3">
+              <div className="space-y-1">
+                <label htmlFor="ai-intake-service" className="text-[11px] font-medium text-secondary">
+                  Service (optional)
+                </label>
+                <input
+                  id="ai-intake-service"
+                  value={intakeService}
+                  onChange={(e) => setIntakeService(e.target.value)}
+                  placeholder="payment-service"
+                  className="w-full rounded-lg border border-[var(--border-subtle)] bg-canvas/80 px-3 py-1.5 text-xs text-primary placeholder:text-muted focus:border-accent focus:outline-none"
+                />
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="ai-intake-env" className="text-[11px] font-medium text-secondary">
+                  Environment
+                </label>
+                <Select
+                  id="ai-intake-env"
+                  value={intakeEnvironment}
+                  onChange={(e) => setIntakeEnvironment(e.target.value as EnvironmentName)}
+                >
+                  <option value="production">production</option>
+                  <option value="staging">staging</option>
+                  <option value="development">development</option>
+                </Select>
+              </div>
+              <div className="flex items-end pb-1">
+                <label className="flex items-center gap-2 text-xs text-secondary">
+                  <input
+                    type="checkbox"
+                    checked={attachSelectedIncident}
+                    disabled={!selectedIncidentId}
+                    onChange={(e) => setAttachSelectedIncident(e.target.checked)}
+                  />
+                  <span>Attach selected incident context</span>
+                </label>
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor="ai-intake-logs" className="text-[11px] font-medium text-secondary">
+                Sanitized Error Logs (optional)
+              </label>
+              <textarea
+                id="ai-intake-logs"
+                rows={2}
+                value={intakeLogs}
+                onChange={(e) => setIntakeLogs(e.target.value)}
+                placeholder="Paste sanitized log lines (secrets and PII are redacted automatically)."
+                className="w-full rounded-lg border border-[var(--border-subtle)] bg-canvas/80 px-3 py-1.5 font-mono text-xs text-primary placeholder:text-muted focus:border-accent focus:outline-none"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <p className="text-[11px] text-secondary">
+                Ordinary conversation skips Groq & incident creation. Incident/security messages
+                auto-persist and trigger Hindsight recall + Groq analysis.
+              </p>
+              <Button type="submit" loading={actionLoading} disabled={missingOrgMembership}>
+                <Sparkles className="h-4 w-4" aria-hidden="true" />
+                <span>{actionLoading ? "Processing Automatically..." : "Send & Auto-Process"}</span>
+              </Button>
+            </div>
+          </form>
+
+          {intakeResult ? (
+            <div className="mt-4 space-y-3 border-t border-[var(--border-subtle)] pt-4">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <Badge variant="indigo">
+                  Intent: {intakeResult.intent.replace(/_/g, " ")}
+                </Badge>
+                <Badge variant={intakeResult.incident_created ? "emerald" : "neutral"}>
+                  {intakeResult.incident_created
+                    ? `Incident Created (#${shortId(intakeResult.incident_id ?? "")})`
+                    : intakeResult.replayed
+                      ? "Idempotent Replay"
+                      : "No Incident Created"}
+                </Badge>
+                <Badge variant={intakeResult.groq_called ? "teal" : "neutral"}>
+                  Groq: {intakeResult.groq_called ? "Invoked" : "Skipped"}
+                </Badge>
+                <Badge variant={intakeResult.hindsight_recalled ? "teal" : "neutral"}>
+                  Hindsight Recall: {intakeResult.hindsight_recalled ? "Executed" : "Skipped/Degraded"}
+                </Badge>
+                <Badge variant="neutral">
+                  Memory Retained: {intakeResult.memory_retained ? "Yes" : "No (Feedback Only)"}
+                </Badge>
+              </div>
+
+              <div className="rounded-xl border border-[var(--border-subtle)] bg-canvas/70 p-3 text-sm text-primary">
+                {intakeResult.reply}
+              </div>
+
+              {intakeResult.warnings.length > 0 ? (
+                <Alert variant="warning" title="Intake Warnings">
+                  <ul className="list-disc space-y-0.5 pl-4">
+                    {intakeResult.warnings.map((w, idx) => (
+                      <li key={idx}>{w}</li>
+                    ))}
+                  </ul>
+                </Alert>
+              ) : null}
+
+              <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                {intakeResult.processing_steps.map((step) => (
+                  <div
+                    key={step.step}
+                    className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-secondary)] px-3 py-2 text-[11px]"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-primary">{step.step}</span>
+                      <Badge
+                        variant={
+                          step.status === "completed"
+                            ? "emerald"
+                            : step.status === "failed"
+                              ? "rose"
+                              : step.status === "degraded"
+                                ? "amber"
+                                : "neutral"
+                        }
+                      >
+                        {step.status}
+                      </Badge>
+                    </div>
+                    <p className="mt-1 text-secondary">{step.detail}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
+        </CardContent>
+      </Card>
+
+      {/* Existing Incident Re-Analysis Controls */}
+      <Card variant="elevated">
+        <CardContent className="flex flex-col gap-4 pt-5 sm:flex-row sm:items-end">
           <div className="flex-1 space-y-1.5">
             <label htmlFor="analyst-select" className="text-xs font-medium text-secondary">
-              Select Incident
+              Inspect or Re-analyze Existing Incident
             </label>
             <Select
               id="analyst-select"
@@ -159,13 +406,14 @@ export function AiAnalystPage() {
 
           <Button
             loading={actionLoading}
+            disabled={!selectedIncidentId || missingOrgMembership}
             onClick={() =>
               selectedIncidentId &&
               void runAnalysis(selectedIncidentId, buildAnalyzeIncidentPayload({ memoryEnabled: true }))
             }
           >
             <Sparkles className="h-4 w-4" aria-hidden="true" />
-            <span>Synthesize Diagnosis</span>
+            <span>Re-run Diagnosis</span>
           </Button>
         </CardContent>
       </Card>
@@ -175,7 +423,12 @@ export function AiAnalystPage() {
           <Card variant="glass">
             <CardHeader>
               <CardTitle>AI Diagnosis & Hypotheses</CardTitle>
-              <CardDescription>Model: {analysis.model_used ?? "Groq structured triage"}</CardDescription>
+              <CardDescription>
+                Model:{" "}
+                {analysis.analysis_status === "failed"
+                  ? "None (analysis failed)"
+                  : analysis.model_used ?? "Groq structured triage"}
+              </CardDescription>
             </CardHeader>
             <CardContent className="space-y-3">
               {analysis.analysis_status === "failed" ? (

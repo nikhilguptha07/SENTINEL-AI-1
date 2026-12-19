@@ -12,7 +12,10 @@ import type {
   IncidentMemoriesResponse,
   IncidentSummaryItem,
   MemoryReferenceItem,
+  MessageProcessRequest,
+  MessageProcessResponse,
   OperationalMetricsResponse,
+  OrgContextStatus,
   SubmitFeedbackRequest,
   SubmitFeedbackResponse,
 } from "@/types/api";
@@ -38,6 +41,10 @@ export interface SentinelContextValue {
   activePage: AppPage;
   setActivePage: (page: AppPage) => void;
   user: AuthUserProfile | null;
+  userRole: string | null;
+  orgContextStatus: OrgContextStatus;
+  orgContextMessage: string | null;
+  hindsightBankId: string | null;
   authLoading: boolean;
   authError: string | null;
   sessionExpired: boolean;
@@ -83,6 +90,10 @@ export interface SentinelContextValue {
     incidentId: string,
     payload: AnalyzeIncidentRequest,
   ) => Promise<IncidentAnalysisResponse | null>;
+  processUserMessage: (
+    payload: MessageProcessRequest,
+    options?: { idempotencyKey?: string },
+  ) => Promise<MessageProcessResponse | null>;
   runComparison: (incidentId: string, includeReflect: boolean) => Promise<DemoCompareResponse | null>;
   submitFeedback: (
     incidentId: string,

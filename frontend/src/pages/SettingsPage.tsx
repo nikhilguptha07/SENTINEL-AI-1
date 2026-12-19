@@ -37,6 +37,10 @@ export function SettingsPage() {
     resetMockDemo,
     loadingData,
     user,
+    userRole,
+    orgContextStatus,
+    orgContextMessage,
+    hindsightBankId,
   } = useSentinelStore();
 
   const publicConfig = getPublicConfigSummary();
@@ -197,8 +201,28 @@ export function SettingsPage() {
           </p>
           <p>
             <strong>Active Organization:</strong>{" "}
-            <code className="font-mono text-secondary">{user?.organizationId ?? "None"}</code>
+            <code className="font-mono text-secondary">
+              {user?.organizationId || "None (no verified organization membership)"}
+            </code>
           </p>
+          <p>
+            <strong>Membership Status / Role:</strong>{" "}
+            <code className="font-mono text-secondary">
+              {orgContextStatus}
+              {userRole ? ` (${userRole})` : ""}
+            </code>
+          </p>
+          <p>
+            <strong>Hindsight Tenant Bank:</strong>{" "}
+            <code className="font-mono text-secondary">
+              {hindsightBankId ?? "Unavailable (no verified organization)"}
+            </code>
+          </p>
+          {orgContextMessage ? (
+            <Alert variant="warning" title="Organization Context Notice">
+              {orgContextMessage}
+            </Alert>
+          ) : null}
           <p className="text-secondary">
             Security guarantee: Server-side privileged credentials (Groq, Hindsight, and Supabase
             service-role keys) are strictly excluded from browser code and{" "}

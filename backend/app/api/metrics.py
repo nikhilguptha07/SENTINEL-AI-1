@@ -26,12 +26,12 @@ def get_metrics(
     if target_org_id is not None:
         require_org_membership(repository, user, target_org_id)
     else:
-        org_ids = repository.get_user_organization_ids(user.user_id)
-        if not org_ids:
+        memberships = repository.get_user_organizations(user.user_id)
+        if not memberships:
             raise AppError(
                 status_code=403,
                 code="FORBIDDEN",
                 message="Caller does not belong to any organization.",
             )
-        target_org_id = org_ids[0]
+        target_org_id = memberships[0]["organization_id"]
     return repository.get_metrics(target_org_id, user_id=user.user_id)

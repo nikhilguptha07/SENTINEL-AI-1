@@ -2,6 +2,7 @@ import type { AxiosInstance } from "axios";
 import { assertJsonObject, createSentinelHttpClient, SentinelApiError } from "@/services/httpClient";
 import type {
   AnalyzeIncidentRequest,
+  AuthContextResponse,
   CreateIncidentRequest,
   DemoCompareRequest,
   DemoCompareResponse,
@@ -12,6 +13,8 @@ import type {
   IncidentListResponse,
   IncidentMemoriesResponse,
   IncidentStatus,
+  MessageProcessRequest,
+  MessageProcessResponse,
   OperationalMetricsResponse,
   Severity,
   SubmitFeedbackRequest,
@@ -35,6 +38,7 @@ export interface CreateIncidentOptions {
 
 export interface SentinelApiClient {
   getHealth(): Promise<HealthResponse>;
+  getAuthContext(): Promise<AuthContextResponse>;
   listIncidents(params?: ListIncidentsParams): Promise<IncidentListResponse>;
   getIncidentDetail(incidentId: string): Promise<IncidentDetailResponse>;
   createIncident(
@@ -45,6 +49,10 @@ export interface SentinelApiClient {
     incidentId: string,
     payload: AnalyzeIncidentRequest,
   ): Promise<IncidentAnalysisResponse>;
+  processMessage(
+    payload: MessageProcessRequest,
+    options?: CreateIncidentOptions,
+  ): Promise<MessageProcessResponse>;
   submitFeedback(
     incidentId: string,
     payload: SubmitFeedbackRequest,
@@ -166,6 +174,41 @@ export class HttpSentinelApiClient implements SentinelApiClient {
     assertContract(
       typeof obj.incident_id === "string" && Boolean(obj.without_memory && obj.with_memory),
       "POST /api/v1/demo/compare",
+    );
+    return data;
+  }
+
+  async getAuthContext(): Promise<AuthContextResponse> {
+    const { data } = await this.http.get<AuthContextResponse>("/api/v1/me");
+    const obj = assertJsonObject(data, "/api/v1/me");
+    assertContract(
+      typeof obj.user_id === "string" &&
+        (obj.membership_status === "resolved" || obj.membership_status === "missing_membership") &&
+        Array.isArray(obj.organizations),
+      "GET /api/v1/me",
+    );
+    return data;
+  }
+
+  async processMessage(
+    payload: MessageProcessRequest,
+    options: CreateIncidentOptions = {},
+  ): Promise<MessageProcessResponse> {
+    const config = options.idempotencyKey
+      ? { headers: { "Idempotency-Key": options.idempotencyKey } }
+      : undefined;
+    const { data } = await this.http.post<MessageProcessResponse>(
+      "/api/v1/messages/process",
+      payload,
+      config,
+    );
+    const obj = assertJsonObject(data, "POST /api/v1/messages/process");
+    assertContract(
+      typeof obj.message_id === "string" &&
+        typeof obj.intent === "string" &&
+        typeof obj.reply === "string" &&
+        Array.isArray(obj.processing_steps),
+      "POST /api/v1/messages/process",
     );
     return data;
   }

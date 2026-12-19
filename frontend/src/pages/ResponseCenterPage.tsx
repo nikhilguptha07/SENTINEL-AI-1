@@ -156,6 +156,7 @@ export function ResponseCenterPage() {
           description="Run AI Analysis on this incident to populate risk-classified response recommendations."
           action={
             <Button
+              disabled={!selectedIncidentId}
               onClick={() =>
                 selectedIncidentId &&
                 void runAnalysis(selectedIncidentId, buildAnalyzeIncidentPayload({ memoryEnabled: true }))

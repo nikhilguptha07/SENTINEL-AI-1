@@ -2,6 +2,7 @@ import type { CreateIncidentOptions, ListIncidentsParams, SentinelApiClient } fr
 import { SentinelApiError } from "@/services/apiClient";
 import type {
   AnalyzeIncidentRequest,
+  AuthContextResponse,
   CreateIncidentRequest,
   DemoCompareRequest,
   DemoCompareResponse,
@@ -14,6 +15,9 @@ import type {
   IncidentListResponse,
   IncidentMemoriesResponse,
   MemoryReferenceItem,
+  MessageIntent,
+  MessageProcessRequest,
+  MessageProcessResponse,
   OperationalMetricsResponse,
   RecalledMemory,
   Severity,
@@ -804,6 +808,142 @@ export class MockSentinelApiClient implements SentinelApiClient {
       },
       generated_at: new Date().toISOString(),
       linked_feedback: linkedFeedback,
+    };
+  }
+
+  async getAuthContext(): Promise<AuthContextResponse> {
+    return {
+      user_id: DEMO_USER_ID,
+      email: "nikhil@sentinel-ops.local",
+      membership_status: "resolved",
+      active_organization_id: DEMO_ORG_ID,
+      active_organization_name: "SENTINEL Ops Demo Org",
+      role: "owner",
+      hindsight_bank_id: `sentinel-org-${DEMO_ORG_ID}`,
+      organizations: [
+        {
+          organization_id: DEMO_ORG_ID,
+          name: "SENTINEL Ops Demo Org",
+          role: "owner",
+          is_demo: true,
+          hindsight_bank_id: `sentinel-org-${DEMO_ORG_ID}`,
+        },
+      ],
+      message: null,
+    };
+  }
+
+  async processMessage(
+    payload: MessageProcessRequest,
+    options: CreateIncidentOptions = {},
+  ): Promise<MessageProcessResponse> {
+    const text = payload.message.trim();
+    const orgId = payload.organization_id || DEMO_ORG_ID;
+    const bankId = `sentinel-org-${orgId}`;
+    const lower = text.toLowerCase();
+    const now = new Date().toISOString();
+
+    let intent: MessageIntent = "general_conversation";
+    if (/(breach|ransomware|exfiltrat|sql injection|unauthorized access|compromised|xss|rce)/i.test(text)) {
+      intent = "security_incident";
+    } else if (/(cve-|threat report|threat intel|ioc|phishing campaign)/i.test(text)) {
+      intent = "threat_report";
+    } else if (/(brute force|suspicious|anomalous|port scan|failed login)/i.test(text)) {
+      intent = "suspicious_activity";
+    } else if (/(outage|oomkilled|crash|database down|hikaripool|connection refused)/i.test(text)) {
+      intent = "system_failure";
+    } else if (/(500|502|503|504|timeout|latency|error|failing|degraded)/i.test(text) || payload.error_logs) {
+      intent = "operational_incident";
+    } else if (payload.incident_id && /^(update|status update)\s*:/i.test(text)) {
+      intent = "incident_update";
+    } else if (payload.incident_id && text.endsWith("?")) {
+      intent = "follow_up_message";
+    } else if (/^(hi|hello|hey|thanks|thank you|help|ok|okay)\b/i.test(lower)) {
+      intent = "general_conversation";
+    }
+
+    const isIncidentIntent =
+      intent === "security_incident" ||
+      intent === "operational_incident" ||
+      intent === "suspicious_activity" ||
+      intent === "system_failure" ||
+      intent === "threat_report";
+
+    if (!isIncidentIntent) {
+      return {
+        message_id: `mock-msg-${Date.now()}`,
+        intent,
+        confidence: 0.9,
+        classification_method: "deterministic_rules",
+        matched_signals: ["mock_adapter_classifier"],
+        organization_id: orgId,
+        hindsight_bank_id: bankId,
+        processing_steps: [
+          { step: "authenticate_and_scope", status: "completed", detail: `[MOCK ADAPTER] Scoped to ${bankId}.` },
+          { step: "classify_intent", status: "completed", detail: `Classified as '${intent}'.` },
+          { step: "groq_analysis", status: "skipped", detail: "Skipped LLM for non-incident message." },
+          { step: "incident_persistence", status: "skipped", detail: "No incident created." },
+        ],
+        reply:
+          "[MOCK ADAPTER] No new incident was created for this conversational/contextual message. Describe an incident, threat, suspicious activity, or paste error logs to run automatic triage.",
+        incident_created: false,
+        incident_id: payload.incident_id ?? null,
+        incident: null,
+        analysis: null,
+        replayed: false,
+        groq_called: false,
+        hindsight_recalled: false,
+        memory_retained: false,
+        warnings: ["[MOCK ADAPTER] Processed locally in browser demo mode."],
+        provider_status: { groq_configured: false, hindsight_configured: false, supabase_configured: false },
+        created_at: now,
+      };
+    }
+
+    const created = await this.createIncident(
+      {
+        organization_id: orgId,
+        title: text.split("\n")[0].slice(0, 120) || "Reported incident",
+        service_name: payload.service_name || "unspecified-service",
+        environment: payload.environment ?? "production",
+        description: text.length >= 10 ? text : `Incident reported: ${text}`,
+        error_logs: payload.error_logs?.trim() || text,
+        reported_severity: intent === "security_incident" ? "critical" : "high",
+      },
+      options,
+    );
+    const analysis = await this.analyzeIncident(created.incident_id, {
+      memory_enabled: payload.memory_enabled ?? true,
+      include_reflect: payload.include_reflect ?? true,
+      max_recalled_memories: 5,
+    });
+    return {
+      message_id: `mock-msg-${Date.now()}`,
+      intent,
+      confidence: 0.85,
+      classification_method: "deterministic_rules",
+      matched_signals: ["mock_adapter_classifier"],
+      organization_id: orgId,
+      hindsight_bank_id: bankId,
+      processing_steps: [
+        { step: "authenticate_and_scope", status: "completed", detail: `[MOCK ADAPTER] Scoped to ${bankId}.` },
+        { step: "classify_intent", status: "completed", detail: `Classified as '${intent}'.` },
+        { step: "incident_persistence", status: "completed", detail: `Created mock incident ${created.incident_id}.` },
+        { step: "groq_analysis", status: "completed", detail: "Simulated analysis via Mock API Adapter." },
+        { step: "hindsight_retain", status: "skipped", detail: "Only verified feedback is retained in Hindsight." },
+      ],
+      reply: `[MOCK ADAPTER] Automatically created mock incident #${created.incident_id.slice(0, 8)} and ran simulated analysis. ${analysis.summary}`,
+      incident_created: true,
+      incident_id: created.incident_id,
+      incident: created,
+      analysis,
+      replayed: false,
+      groq_called: true,
+      hindsight_recalled: payload.memory_enabled ?? true,
+      memory_retained: false,
+      warnings: ["[MOCK ADAPTER] Simulated intake result — live backend is not connected."],
+      provider_status: { groq_configured: false, hindsight_configured: false, supabase_configured: false },
+      created_at: now,
     };
   }
 

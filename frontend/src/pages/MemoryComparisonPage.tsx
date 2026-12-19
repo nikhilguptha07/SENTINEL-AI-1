@@ -65,6 +65,7 @@ export function MemoryComparisonPage() {
 
             <Button
               loading={actionLoading}
+              disabled={!selectedIncidentId}
               onClick={() => selectedIncidentId && void runComparison(selectedIncidentId, includeReflect)}
             >
               <GitCompare className="h-4 w-4" aria-hidden="true" />
@@ -82,6 +83,7 @@ export function MemoryComparisonPage() {
           action={
             <Button
               loading={actionLoading}
+              disabled={!selectedIncidentId}
               onClick={() => selectedIncidentId && void runComparison(selectedIncidentId, includeReflect)}
             >
               <Sparkles className="h-4 w-4" aria-hidden="true" />

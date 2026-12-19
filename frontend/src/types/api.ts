@@ -238,3 +238,88 @@ export interface OperationalMetricsResponse {
 
 export type AdapterMode = "auto" | "live" | "mock";
 export type DataSourceOrigin = "live_backend" | "mock_adapter";
+
+export type OrgRole = "owner" | "admin" | "member";
+export type OrgContextStatus = "idle" | "loading" | "resolved" | "missing_membership" | "lookup_error";
+
+export interface OrganizationMembershipItem {
+  organization_id: string;
+  name: string | null;
+  role: OrgRole;
+  is_demo: boolean;
+  hindsight_bank_id: string;
+}
+
+export interface AuthContextResponse {
+  user_id: string;
+  email: string | null;
+  membership_status: "resolved" | "missing_membership";
+  active_organization_id: string | null;
+  active_organization_name: string | null;
+  role: OrgRole | null;
+  hindsight_bank_id: string | null;
+  organizations: OrganizationMembershipItem[];
+  message: string | null;
+}
+
+export type MessageIntent =
+  | "security_incident"
+  | "operational_incident"
+  | "suspicious_activity"
+  | "system_failure"
+  | "threat_report"
+  | "general_conversation"
+  | "follow_up_message"
+  | "incident_update";
+
+export interface ConversationTurn {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface MessageProcessRequest {
+  message: string;
+  organization_id?: string;
+  incident_id?: string;
+  service_name?: string;
+  environment?: EnvironmentName;
+  error_logs?: string;
+  memory_enabled?: boolean;
+  include_reflect?: boolean;
+  conversation_history?: ConversationTurn[];
+}
+
+export interface ProcessingStep {
+  step: string;
+  status: "completed" | "skipped" | "degraded" | "failed";
+  detail: string;
+}
+
+export interface ProviderStatusSnapshot {
+  groq_configured: boolean;
+  hindsight_configured: boolean;
+  supabase_configured: boolean;
+}
+
+export interface MessageProcessResponse {
+  message_id: string;
+  intent: MessageIntent;
+  confidence: number;
+  classification_method: string;
+  matched_signals: string[];
+  organization_id: string;
+  hindsight_bank_id: string;
+  processing_steps: ProcessingStep[];
+  reply: string;
+  incident_created: boolean;
+  incident_id: string | null;
+  incident: Incident | null;
+  analysis: IncidentAnalysisResponse | null;
+  replayed: boolean;
+  groq_called: boolean;
+  hindsight_recalled: boolean;
+  memory_retained: boolean;
+  warnings: string[];
+  provider_status: ProviderStatusSnapshot;
+  created_at: string;
+}

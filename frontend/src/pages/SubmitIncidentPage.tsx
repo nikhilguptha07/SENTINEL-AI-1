@@ -12,7 +12,15 @@ import { buildAnalyzeIncidentPayload } from "@/services/sentinelService";
 import type { EnvironmentName, Severity } from "@/types/api";
 
 export function SubmitIncidentPage() {
-  const { createIncident, runAnalysis, setActivePage, actionLoading } = useSentinelStore();
+  const {
+    createIncident,
+    runAnalysis,
+    setActivePage,
+    actionLoading,
+    orgContextStatus,
+    orgContextMessage,
+  } = useSentinelStore();
+  const missingOrgMembership = orgContextStatus === "missing_membership";
 
   const [title, setTitle] = useState("");
   const [serviceName, setServiceName] = useState("");
@@ -132,6 +140,12 @@ export function SubmitIncidentPage() {
 
         <CardContent>
           <form onSubmit={(e) => void handleSubmit(e)} className="space-y-5">
+            {missingOrgMembership ? (
+              <Alert variant="error" title="Organization Membership Required">
+                {orgContextMessage ??
+                  "Your account is not assigned to an organization yet. Ask an administrator to add your user to organization_members before submitting incidents."}
+              </Alert>
+            ) : null}
             {validationError ? (
               <Alert variant="error" title="Validation Error">
                 {validationError}
@@ -298,7 +312,7 @@ export function SubmitIncidentPage() {
               <Button type="button" variant="outline" onClick={() => setActivePage("overview")}>
                 Cancel
               </Button>
-              <Button type="submit" disabled={actionLoading}>
+              <Button type="submit" disabled={actionLoading || missingOrgMembership}>
                 {autoAnalyze ? (
                   <Sparkles className="h-4 w-4" aria-hidden="true" />
                 ) : (

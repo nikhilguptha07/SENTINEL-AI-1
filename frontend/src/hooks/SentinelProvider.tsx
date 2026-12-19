@@ -22,7 +22,7 @@ import {
   isUuid,
   readStoredDemoSession,
   resolveApiBaseUrl,
-  resolveUserOrganizationFromSupabase,
+  resolveUserOrganizationDetailed,
   sessionToProfile,
   shouldTriggerProtectedFetch,
   writeStoredDemoSession,
@@ -42,7 +42,10 @@ import type {
   IncidentMemoriesResponse,
   IncidentSummaryItem,
   MemoryReferenceItem,
+  MessageProcessRequest,
+  MessageProcessResponse,
   OperationalMetricsResponse,
+  OrgContextStatus,
   SubmitFeedbackRequest,
   SubmitFeedbackResponse,
 } from "@/types/api";
@@ -80,6 +83,16 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
   // Enabling mock fallback alone never auto-authenticates: initial demo state restores ONLY an
   // explicitly initiated dev demo session from tab sessionStorage, or starts unauthenticated (`null`).
   const [user, setUser] = useState<AuthUserProfile | null>(() => readStoredDemoSession());
+  const [userRole, setUserRole] = useState<string | null>(null);
+  const [orgContextStatus, setOrgContextStatus] = useState<OrgContextStatus>(() => {
+    const demo = readStoredDemoSession();
+    return demo?.organizationId ? "resolved" : "idle";
+  });
+  const [orgContextMessage, setOrgContextMessage] = useState<string | null>(null);
+  const [hindsightBankId, setHindsightBankId] = useState<string | null>(() => {
+    const demo = readStoredDemoSession();
+    return demo?.organizationId ? `sentinel-org-${demo.organizationId}` : null;
+  });
   const [authLoading, setAuthLoading] = useState<boolean>(isSupabaseConfigured());
   const [authError, setAuthError] = useState<string | null>(null);
   const [sessionExpired, setSessionExpired] = useState<boolean>(false);
@@ -157,6 +170,10 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
     setMetrics(null);
     setLastComparison(null);
     setSelectedIncidentId("");
+    setUserRole(null);
+    setOrgContextStatus("idle");
+    setOrgContextMessage(null);
+    setHindsightBankId(null);
     setActionError(null);
     setActionLoading(false);
     setLoadingData(false);
@@ -222,18 +239,38 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
     ): Promise<boolean> => {
       const opId = ++authOperationIdRef.current;
       const baseProfile = sessionToProfile(session);
-      const resolvedOrg = await resolveUserOrganizationFromSupabase(client, session.user.id);
+      const resolution = await resolveUserOrganizationDetailed(client, session.user.id);
       if (isCancelled?.() || opId !== authOperationIdRef.current) {
         return false;
       }
-      const hydratedProfile: AuthUserProfile = resolvedOrg
-        ? {
-            ...baseProfile,
-            organizationId: resolvedOrg.organizationId,
-            organizationName: resolvedOrg.organizationName ?? baseProfile.organizationName,
-          }
-        : baseProfile;
-      applyAuthenticatedProfile(hydratedProfile);
+      if (resolution.status === "resolved" && resolution.organization) {
+        const org = resolution.organization;
+        setUserRole(org.role ?? null);
+        setOrgContextStatus("resolved");
+        setOrgContextMessage(null);
+        setHindsightBankId(`sentinel-org-${org.organizationId}`);
+        applyAuthenticatedProfile({
+          ...baseProfile,
+          organizationId: org.organizationId,
+          organizationName: org.organizationName ?? baseProfile.organizationName,
+        });
+        return true;
+      }
+
+      // Never carry an unverified user_metadata.organization_id when membership lookup failed
+      // or returned zero rows. The authoritative backend GET /api/v1/me call will confirm state.
+      setUserRole(null);
+      setOrgContextStatus(resolution.status);
+      setOrgContextMessage(resolution.errorMessage);
+      setHindsightBankId(null);
+      applyAuthenticatedProfile({
+        ...baseProfile,
+        organizationId: "",
+        organizationName:
+          resolution.status === "missing_membership"
+            ? "No organization membership"
+            : "Organization unverified",
+      });
       return true;
     },
     [applyAuthenticatedProfile],
@@ -308,11 +345,13 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
 
     const run = (async () => {
       try {
-        const [healthSettled, listSettled, metricsSettled] = await Promise.allSettled([
-          service.getHealth(),
-          service.listIncidents({ limit: 50 }),
-          service.getMetrics(orgId),
-        ]);
+        const [healthSettled, contextSettled, listSettled, metricsSettled] =
+          await Promise.allSettled([
+            service.getHealth(),
+            service.getAuthContext(),
+            service.listIncidents({ limit: 50 }),
+            service.getMetrics(orgId),
+          ]);
         if (
           epoch !== sessionEpochRef.current ||
           !isAuthorizedSession(userRef.current, isDemoAuthAllowed())
@@ -322,6 +361,7 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
 
         const primaryErrors: unknown[] = [];
         let expiredHandled = false;
+        let missingMembershipConfirmed = false;
         const collectError = (reason: unknown) => {
           if (reason instanceof SentinelApiError && reason.status === 401) {
             if (!expiredHandled) {
@@ -341,6 +381,58 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
           collectError(healthSettled.reason);
         }
 
+        if (contextSettled.status === "fulfilled") {
+          const ctxRes = contextSettled.value;
+          const ctx = ctxRes.data;
+          if (ctx.membership_status === "resolved" && ctx.active_organization_id) {
+            setUserRole(ctx.role ?? null);
+            setOrgContextStatus("resolved");
+            setOrgContextMessage(null);
+            setHindsightBankId(
+              ctx.hindsight_bank_id ?? `sentinel-org-${ctx.active_organization_id}`,
+            );
+            const activeProfile = userRef.current;
+            if (
+              activeProfile &&
+              activeProfile.authSource === "supabase" &&
+              (activeProfile.organizationId !== ctx.active_organization_id ||
+                (ctx.active_organization_name &&
+                  activeProfile.organizationName !== ctx.active_organization_name))
+            ) {
+              const patchedProfile: AuthUserProfile = {
+                ...activeProfile,
+                organizationId: ctx.active_organization_id,
+                organizationName: ctx.active_organization_name ?? activeProfile.organizationName,
+              };
+              lastDashboardKeyRef.current = `${patchedProfile.id}:${patchedProfile.authSource}:${patchedProfile.organizationId}`;
+              userRef.current = patchedProfile;
+              setUser(patchedProfile);
+            }
+          } else {
+            missingMembershipConfirmed = true;
+            setUserRole(null);
+            setOrgContextStatus("missing_membership");
+            setOrgContextMessage(
+              ctx.message ??
+                "Your account does not belong to any organization yet. Ask an administrator to add your user to organization_members.",
+            );
+            setHindsightBankId(null);
+            const activeProfile = userRef.current;
+            if (activeProfile && activeProfile.authSource === "supabase" && activeProfile.organizationId) {
+              const clearedProfile: AuthUserProfile = {
+                ...activeProfile,
+                organizationId: "",
+                organizationName: "No organization membership",
+              };
+              lastDashboardKeyRef.current = `${clearedProfile.id}:${clearedProfile.authSource}:`;
+              userRef.current = clearedProfile;
+              setUser(clearedProfile);
+            }
+          }
+        } else if (isUnauthorizedError(contextSettled.reason)) {
+          collectError(contextSettled.reason);
+        }
+
         if (metricsSettled.status === "fulfilled") {
           const metricsRes = metricsSettled.value;
           setMetrics(metricsRes.data);
@@ -350,6 +442,7 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
             activeProfile &&
             activeProfile.authSource === "supabase" &&
             !activeProfile.organizationId &&
+            !missingMembershipConfirmed &&
             metricsRes.origin === "live_backend" &&
             isUuid(resolvedMetricsOrgId)
           ) {
@@ -360,8 +453,17 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
             lastDashboardKeyRef.current = `${patchedProfile.id}:${patchedProfile.authSource}:${patchedProfile.organizationId}`;
             userRef.current = patchedProfile;
             setUser(patchedProfile);
+            setOrgContextStatus("resolved");
+            setOrgContextMessage(null);
+            setHindsightBankId(`sentinel-org-${resolvedMetricsOrgId}`);
           }
-        } else {
+        } else if (
+          !(
+            missingMembershipConfirmed &&
+            metricsSettled.reason instanceof SentinelApiError &&
+            metricsSettled.reason.status === 403
+          )
+        ) {
           collectError(metricsSettled.reason);
         }
 
@@ -746,6 +848,88 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
     [handleProtectedError, loadIncidentDetail, refreshDashboard, service],
   );
 
+  const processUserMessage = useCallback(
+    async (
+      payload: MessageProcessRequest,
+      options?: { idempotencyKey?: string },
+    ): Promise<MessageProcessResponse | null> => {
+      if (!isAuthorizedSession(userRef.current, isDemoAuthAllowed())) return null;
+      const epoch = sessionEpochRef.current;
+      const resolvedOrgId =
+        userRef.current?.organizationId?.trim() ||
+        (userRef.current?.authSource === "demo_local" ? DEFAULT_DEMO_ORG_ID : "") ||
+        undefined;
+      setActionLoading(true);
+      setActionError(null);
+      try {
+        const res = await service.processMessage(
+          {
+            ...payload,
+            organization_id: payload.organization_id ?? resolvedOrgId,
+          },
+          options,
+        );
+        if (epoch !== sessionEpochRef.current) return null;
+        setDataOrigin(res.origin);
+        setStatusBanner(res.fallbackWarning);
+
+        const data = res.data;
+        if (data.hindsight_bank_id) {
+          setHindsightBankId(data.hindsight_bank_id);
+        }
+        if (data.organization_id && userRef.current?.authSource === "supabase" && !userRef.current.organizationId) {
+          const patched: AuthUserProfile = {
+            ...userRef.current,
+            organizationId: data.organization_id,
+          };
+          userRef.current = patched;
+          setUser(patched);
+          setOrgContextStatus("resolved");
+          setOrgContextMessage(null);
+        }
+
+        if (data.incident) {
+          const inc = data.incident;
+          setSelectedIncidentId(inc.incident_id);
+          setIncidentDetails((prev) => {
+            const existing = prev[inc.incident_id];
+            return {
+              ...prev,
+              [inc.incident_id]: {
+                ...inc,
+                latest_analysis: data.analysis ?? existing?.latest_analysis ?? null,
+                feedback_history: existing?.feedback_history ?? [],
+              },
+            };
+          });
+          setIncidents((prev) => {
+            const summary: IncidentSummaryItem = {
+              incident_id: inc.incident_id,
+              title: inc.title,
+              service_name: inc.service_name,
+              environment: inc.environment,
+              severity: inc.classified_severity ?? inc.reported_severity ?? "medium",
+              status: inc.status,
+              created_at: inc.created_at,
+              updated_at: inc.updated_at,
+            };
+            return [summary, ...prev.filter((item) => item.incident_id !== inc.incident_id)];
+          });
+          if (data.incident_created || data.groq_called) {
+            void refreshDashboard();
+          }
+        }
+        return data;
+      } catch (error) {
+        handleProtectedError(error, "Failed to process message.", epoch);
+        return null;
+      } finally {
+        if (epoch === sessionEpochRef.current) setActionLoading(false);
+      }
+    },
+    [handleProtectedError, refreshDashboard, service],
+  );
+
   const runComparison = useCallback(
     async (incidentId: string, includeReflect: boolean): Promise<DemoCompareResponse | null> => {
       if (!isAuthorizedSession(userRef.current, isDemoAuthAllowed())) return null;
@@ -912,6 +1096,10 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
       authOperationIdRef.current += 1;
       const demoProfile = createDemoOperatorProfile(email, roleLabel);
       writeStoredDemoSession(demoProfile);
+      setUserRole("owner");
+      setOrgContextStatus("resolved");
+      setOrgContextMessage(null);
+      setHindsightBankId(`sentinel-org-${demoProfile.organizationId}`);
       applyAuthenticatedProfile(demoProfile);
       setSelectedIncidentId(INCIDENT_B_ID);
       return true;
@@ -951,6 +1139,10 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
         activePage,
         setActivePage,
         user,
+        userRole,
+        orgContextStatus,
+        orgContextMessage,
+        hindsightBankId,
         authLoading,
         authError,
         sessionExpired,
@@ -981,6 +1173,7 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
         refreshIncidentMemories,
         createIncident,
         runAnalysis,
+        processUserMessage,
         runComparison,
         submitFeedback,
         resetMockDemo,

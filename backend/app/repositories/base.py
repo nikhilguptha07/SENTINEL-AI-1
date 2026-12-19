@@ -28,6 +28,9 @@ class IncidentRepository(Protocol):
     def get_user_organization_ids(self, user_id: UUID) -> list[UUID]:
         """Return all organization IDs the user belongs to."""
 
+    def get_user_organizations(self, user_id: UUID) -> list[dict[str, Any]]:
+        """Return deterministically ranked verified organization memberships for ``user_id``."""
+
     def create_incident(self, user_id: UUID, payload: IncidentCreateRequest) -> IncidentResponse:
         """Persist a newly reported incident after verifying organization membership."""
 

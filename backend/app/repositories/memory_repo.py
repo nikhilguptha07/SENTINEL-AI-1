@@ -30,6 +30,7 @@ from backend.app.schemas.feedback import (
 )
 from backend.app.schemas.incidents import IncidentCreateRequest, IncidentListItem, IncidentResponse
 from backend.app.schemas.memories import MemoryReferenceItem, MetricsResponse, SeverityBreakdown
+from memory import build_org_bank_id
 
 
 class InMemoryIncidentRepository:
@@ -39,6 +40,7 @@ class InMemoryIncidentRepository:
         self._lock = RLock()
         self._memberships: dict[UUID, set[UUID]] = {}
         self._member_roles: dict[tuple[UUID, UUID], str] = {}
+        self._org_metadata: dict[UUID, tuple[str | None, bool]] = {}
         self._incidents: dict[UUID, IncidentResponse] = {}
         self._analyses: dict[UUID, AnalysisResponse] = {}
         self._analysis_orgs: dict[UUID, UUID] = {}
@@ -60,12 +62,17 @@ class InMemoryIncidentRepository:
         user_id: UUID,
         organization_id: UUID,
         role: str = OrgRole.MEMBER.value,
+        *,
+        name: str | None = None,
+        is_demo: bool = False,
     ) -> None:
         """Register an organization membership with server-validated role."""
         validated_role = OrgRole(role).value
         with self._lock:
             self._memberships.setdefault(user_id, set()).add(organization_id)
             self._member_roles[(user_id, organization_id)] = validated_role
+            if name is not None or is_demo:
+                self._org_metadata[organization_id] = (name, is_demo)
 
     def is_org_member(self, user_id: UUID, organization_id: UUID) -> bool:
         return self.get_org_member_role(user_id, organization_id) is not None
@@ -102,8 +109,37 @@ class InMemoryIncidentRepository:
         return set(self.get_user_organization_ids(user_id))
 
     def get_user_organization_ids(self, user_id: UUID) -> list[UUID]:
+        return [item["organization_id"] for item in self.get_user_organizations(user_id)]
+
+    def get_user_organizations(self, user_id: UUID) -> list[dict[str, Any]]:
+        role_rank = {
+            OrgRole.OWNER.value: 3,
+            OrgRole.ADMIN.value: 2,
+            OrgRole.MEMBER.value: 1,
+        }
         with self._lock:
-            return sorted(self._memberships.get(user_id, set()), key=str)
+            org_ids = list(self._memberships.get(user_id, set()))
+            rows: list[dict[str, Any]] = []
+            for oid in org_ids:
+                role = self._member_roles.get((user_id, oid), OrgRole.MEMBER.value)
+                name, is_demo = self._org_metadata.get(oid, (None, False))
+                rows.append(
+                    {
+                        "organization_id": oid,
+                        "name": name,
+                        "role": role,
+                        "is_demo": is_demo,
+                        "hindsight_bank_id": build_org_bank_id(str(oid)),
+                    }
+                )
+        rows.sort(
+            key=lambda item: (
+                1 if item["is_demo"] else 0,
+                -role_rank.get(str(item["role"]), 0),
+                str(item["organization_id"]),
+            )
+        )
+        return rows
 
     def create_incident(self, user_id: UUID, payload: IncidentCreateRequest) -> IncidentResponse:
         self._require_org_member(user_id, payload.organization_id)

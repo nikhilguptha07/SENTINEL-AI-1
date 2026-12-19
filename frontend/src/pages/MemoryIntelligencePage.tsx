@@ -29,6 +29,10 @@ function formatMemoryStatusLabel(status: string | null | undefined): string {
 export function MemoryIntelligencePage() {
   const {
     user,
+    orgContextStatus,
+    orgContextMessage,
+    hindsightBankId,
+    backendHealth,
     memoriesByIncident,
     memoryBankIdByIncident,
     liveMemoryByIncident,
@@ -43,9 +47,17 @@ export function MemoryIntelligencePage() {
 
   const [refreshingLive, setRefreshingLive] = useState(false);
 
-  const bankId =
+  const resolvedBankId =
     memoryBankIdByIncident[selectedIncidentId] ||
-    (user?.organizationId ? `sentinel-org-${user.organizationId}` : "Unavailable (no organization)");
+    hindsightBankId ||
+    (user?.organizationId ? `sentinel-org-${user.organizationId}` : "");
+  const bankId =
+    resolvedBankId ||
+    (orgContextStatus === "missing_membership"
+      ? "Unavailable — no organization membership"
+      : orgContextStatus === "lookup_error"
+        ? "Unavailable — membership lookup failed"
+        : "Unavailable (organization context not resolved)");
   const allMemories = Object.entries(memoriesByIncident).flatMap(([incId, items]) =>
     items.map((item) => ({ ...item, incident_id: item.incident_id ?? incId })),
   );
@@ -104,8 +116,32 @@ export function MemoryIntelligencePage() {
 
   return (
     <div className="space-y-5">
+      {orgContextStatus === "missing_membership" || orgContextStatus === "lookup_error" ? (
+        <Alert
+          variant="error"
+          title={
+            orgContextStatus === "missing_membership"
+              ? "Organization Membership Required"
+              : "Unable to Verify Organization Context"
+          }
+        >
+          {orgContextMessage ??
+            "No verified organization membership is attached to your account. Ask an administrator to add your user to organization_members before accessing Hindsight memory."}
+        </Alert>
+      ) : null}
+
       <Alert variant="info" title="Organization-Scoped Hindsight Memory Bank">
         Memories are isolated per tenant under bank <code className="font-mono">{bankId}</code>.
+        {backendHealth ? (
+          <>
+            {" "}
+            Hindsight provider status:{" "}
+            <strong>
+              {backendHealth.checks.hindsight_configured ? "Configured" : "Not configured"}
+            </strong>
+            .
+          </>
+        ) : null}{" "}
         Secrets, API tokens, and customer PII are redacted before Hindsight Retain, and unverified
         hypotheses are never stored as confirmed root causes.
       </Alert>
@@ -116,8 +152,15 @@ export function MemoryIntelligencePage() {
             <p className="text-xs text-secondary">Active Hindsight Bank ID</p>
             <p className="mt-2 truncate font-mono text-sm font-semibold text-accent">{bankId}</p>
             <p className="mt-1 flex items-center gap-1 text-[11px] text-secondary">
-              <Lock className="h-3 w-3 text-emerald-500" aria-hidden="true" />
-              <span>Multi-tenant isolated</span>
+              <Lock
+                className={`h-3 w-3 ${resolvedBankId ? "text-emerald-500" : "text-amber-500"}`}
+                aria-hidden="true"
+              />
+              <span>
+                {resolvedBankId
+                  ? "Multi-tenant isolated"
+                  : "Awaiting verified organization membership"}
+              </span>
             </p>
           </CardContent>
         </Card>

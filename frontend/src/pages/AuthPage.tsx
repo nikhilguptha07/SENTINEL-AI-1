@@ -257,7 +257,11 @@ export function AuthPage() {
                     <span>Signed in as {user.email}</span>
                   </div>
                   <p className="font-mono text-[11px] text-secondary">
-                    Organization: {user.organizationName} · Mode: {user.authSource}
+                    Organization:{" "}
+                    {user.organizationId
+                      ? user.organizationName
+                      : "No verified organization membership"}{" "}
+                    · Mode: {user.authSource}
                   </p>
                   <div className="flex flex-wrap gap-2">
                     <Button size="sm" onClick={() => navigate(redirectTarget)}>

@@ -236,22 +236,109 @@ class SupabaseIncidentRepository:
             raise AppError(503, "DATABASE_ERROR", "Failed to verify organization membership.") from None
 
     def get_user_organization_ids(self, user_id: UUID) -> list[UUID]:
+        return [item["organization_id"] for item in self.get_user_organizations(user_id)]
+
+    def get_user_organizations(self, user_id: UUID) -> list[dict[str, Any]]:
+        """Load deterministically ranked organization memberships for ``user_id``.
+
+        Falls back from embedded ``organizations(id, name, is_demo)`` to flat
+        ``organization_members`` columns only on PostgREST schema/relation errors.
+        """
         if user_id is None:
             raise AppError(403, "FORBIDDEN", "Verified user identity is required.")
+
+        from memory import build_org_bank_id
+
+        client = self._get_client()
+        raw_rows: list[dict[str, Any]]
         try:
             res = (
-                self._get_client()
-                .table("organization_members")
-                .select("organization_id")
+                client.table("organization_members")
+                .select("organization_id, role, organizations(id, name, is_demo)")
                 .eq("user_id", str(user_id))
                 .execute()
             )
-            return [UUID(str(row["organization_id"])) for row in (res.data or [])]
-        except AppError:
-            raise
+            raw_rows = list(res.data or [])
         except Exception as exc:
-            log_audit_event("database.error", operation="get_user_organization_ids", error_type=type(exc).__name__, error=str(exc))
-            raise AppError(503, "DATABASE_ERROR", "Failed to load user organizations.") from None
+            err_text = str(exc).lower()
+            is_embed_error = any(
+                marker in err_text
+                for marker in ("pgrst200", "42703", "relationship", "is_demo", "organizations")
+            )
+            if not is_embed_error:
+                log_audit_event(
+                    "database.error",
+                    operation="get_user_organizations",
+                    error_type=type(exc).__name__,
+                    error=str(exc),
+                )
+                raise AppError(503, "DATABASE_ERROR", "Failed to load user organizations.") from None
+            try:
+                fallback_res = (
+                    client.table("organization_members")
+                    .select("organization_id, role")
+                    .eq("user_id", str(user_id))
+                    .execute()
+                )
+                raw_rows = list(fallback_res.data or [])
+            except Exception as fallback_exc:
+                log_audit_event(
+                    "database.error",
+                    operation="get_user_organizations_fallback",
+                    error_type=type(fallback_exc).__name__,
+                    error=str(fallback_exc),
+                )
+                raise AppError(503, "DATABASE_ERROR", "Failed to load user organizations.") from None
+
+        role_rank = {
+            OrgRole.OWNER.value: 3,
+            OrgRole.ADMIN.value: 2,
+            OrgRole.MEMBER.value: 1,
+        }
+        items: list[dict[str, Any]] = []
+        for row in raw_rows:
+            raw_org_id = row.get("organization_id")
+            if not raw_org_id:
+                continue
+            try:
+                org_id = UUID(str(raw_org_id))
+            except ValueError:
+                continue
+            try:
+                role = OrgRole(str(row.get("role", "member"))).value
+            except ValueError:
+                continue
+            embed = row.get("organizations")
+            if isinstance(embed, list):
+                embed = embed[0] if embed else None
+            name: str | None = None
+            is_demo: bool | None = None
+            if isinstance(embed, dict):
+                raw_name = embed.get("name")
+                if isinstance(raw_name, str) and raw_name.strip():
+                    name = raw_name.strip()
+                if isinstance(embed.get("is_demo"), bool):
+                    is_demo = embed["is_demo"]
+            items.append(
+                {
+                    "organization_id": org_id,
+                    "name": name,
+                    "role": role,
+                    "is_demo": bool(is_demo) if is_demo is not None else False,
+                    "_demo_rank": 0 if is_demo is False else (2 if is_demo is True else 1),
+                    "hindsight_bank_id": build_org_bank_id(str(org_id)),
+                }
+            )
+        items.sort(
+            key=lambda item: (
+                item["_demo_rank"],
+                -role_rank.get(str(item["role"]), 0),
+                str(item["organization_id"]),
+            )
+        )
+        for item in items:
+            item.pop("_demo_rank", None)
+        return items
 
     def create_incident(self, user_id: UUID, payload: IncidentCreateRequest) -> IncidentResponse:
         """Verify membership and insert sanitized incident (two PostgREST requests, not atomic)."""

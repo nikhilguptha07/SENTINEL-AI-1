@@ -9,6 +9,7 @@ import { MockSentinelApiClient } from "@/services/mockApiAdapter";
 import type {
   AdapterMode,
   AnalyzeIncidentRequest,
+  AuthContextResponse,
   CreateIncidentRequest,
   DataSourceOrigin,
   DemoCompareRequest,
@@ -19,6 +20,8 @@ import type {
   IncidentDetailResponse,
   IncidentListResponse,
   IncidentMemoriesResponse,
+  MessageProcessRequest,
+  MessageProcessResponse,
   OperationalMetricsResponse,
   SubmitFeedbackRequest,
   SubmitFeedbackResponse,
@@ -139,6 +142,17 @@ export class SentinelService {
 
   getHealth(): Promise<ServiceCallResult<HealthResponse>> {
     return this.execute((c) => c.getHealth());
+  }
+
+  getAuthContext(): Promise<ServiceCallResult<AuthContextResponse>> {
+    return this.execute((c) => c.getAuthContext());
+  }
+
+  processMessage(
+    payload: MessageProcessRequest,
+    options?: CreateIncidentOptions,
+  ): Promise<ServiceCallResult<MessageProcessResponse>> {
+    return this.execute((c) => c.processMessage(payload, options), { isMutation: true });
   }
 
   listIncidents(params?: ListIncidentsParams): Promise<ServiceCallResult<IncidentListResponse>> {
