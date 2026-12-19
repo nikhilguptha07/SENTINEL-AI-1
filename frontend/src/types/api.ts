@@ -323,3 +323,41 @@ export interface MessageProcessResponse {
   provider_status: ProviderStatusSnapshot;
   created_at: string;
 }
+
+export type RealtimeConnectionState =
+  | "idle"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "fallback_polling"
+  | "disconnected";
+
+export type IncidentRealtimeEventType =
+  | "incident.created"
+  | "incident.updated"
+  | "analysis.completed";
+
+export interface IncidentRealtimePayload {
+  incident_id: string;
+  title?: string;
+  service_name?: string;
+  environment?: EnvironmentName;
+  severity?: Severity;
+  status?: IncidentStatus;
+  analysis_id?: string;
+  analysis_status?: AnalysisStatus;
+  memory_enabled?: boolean;
+  model_used?: string | null;
+  recalled_memory_count?: number;
+  created_at: string;
+  updated_at?: string;
+}
+
+export interface IncidentRealtimeEvent {
+  type: IncidentRealtimeEventType;
+  event_id: string;
+  organization_id: string;
+  incident_id: string;
+  timestamp: string;
+  payload: IncidentRealtimePayload;
+}

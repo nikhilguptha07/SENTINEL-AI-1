@@ -16,6 +16,7 @@ import type {
   MessageProcessResponse,
   OperationalMetricsResponse,
   OrgContextStatus,
+  RealtimeConnectionState,
   SubmitFeedbackRequest,
   SubmitFeedbackResponse,
 } from "@/types/api";
@@ -45,6 +46,10 @@ export interface SentinelContextValue {
   orgContextStatus: OrgContextStatus;
   orgContextMessage: string | null;
   hindsightBankId: string | null;
+  realtimeStatus: RealtimeConnectionState;
+  realtimeLastEventAt: string | null;
+  realtimeEventCount: number;
+  realtimeError: string | null;
   authLoading: boolean;
   authError: string | null;
   sessionExpired: boolean;

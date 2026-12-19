@@ -25,6 +25,10 @@ function createMockContext(overrides: Partial<SentinelContextValue> = {}): Senti
     orgContextMessage:
       "Your account does not belong to any organization yet. Ask an administrator to add your user to organization_members.",
     hindsightBankId: null,
+    realtimeStatus: "idle",
+    realtimeLastEventAt: null,
+    realtimeEventCount: 0,
+    realtimeError: null,
     authLoading: false,
     authError: null,
     sessionExpired: false,

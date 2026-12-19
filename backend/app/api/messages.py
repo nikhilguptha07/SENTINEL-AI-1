@@ -13,6 +13,12 @@ from backend.app.repositories.base import IncidentRepository
 from backend.app.schemas.messages import MessageProcessRequest, MessageProcessResponse
 from backend.app.services.incident_agent import IncidentAgentService
 from backend.app.services.message_intake import MessageIntakeService
+from backend.app.services.ws_manager import (
+    IncidentWebSocketManager,
+    build_analysis_event_payload,
+    build_incident_event_payload,
+    get_ws_manager,
+)
 
 router = APIRouter(prefix="/messages", tags=["messages"])
 
@@ -26,6 +32,7 @@ def process_message(
     repository: IncidentRepository = Depends(get_repository),
     agent: IncidentAgentService = Depends(get_incident_agent),
     settings: Settings = Depends(get_settings),
+    ws_manager: IncidentWebSocketManager = Depends(get_ws_manager),
 ) -> MessageProcessResponse:
     """Authenticate, resolve organization, classify, recall memory, analyze, and persist automatically."""
     if payload.organization_id is not None:
@@ -60,4 +67,29 @@ def process_message(
     )
     if result.replayed:
         response.headers["X-Idempotency-Replayed"] = "true"
+    else:
+        if result.incident_created and result.incident is not None:
+            ws_manager.publish_incident_event(
+                "incident.created",
+                organization_id=result.organization_id,
+                incident_id=result.incident.incident_id,
+                payload=build_incident_event_payload(result.incident),
+            )
+        elif result.groq_called and result.incident is not None:
+            ws_manager.publish_incident_event(
+                "incident.updated",
+                organization_id=result.organization_id,
+                incident_id=result.incident.incident_id,
+                payload=build_incident_event_payload(result.incident),
+            )
+        if result.groq_called and result.analysis is not None and result.incident is not None:
+            ws_manager.publish_incident_event(
+                "analysis.completed",
+                organization_id=result.organization_id,
+                incident_id=result.incident.incident_id,
+                payload=build_analysis_event_payload(
+                    result.analysis,
+                    incident_status=str(getattr(result.incident.status, "value", result.incident.status)),
+                ),
+            )
     return result

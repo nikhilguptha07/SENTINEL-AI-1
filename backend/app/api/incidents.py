@@ -30,6 +30,12 @@ from backend.app.schemas.incidents import (
 )
 from backend.app.schemas.memories import IncidentMemoriesResponse
 from backend.app.services.incident_agent import IncidentAgentService
+from backend.app.services.ws_manager import (
+    IncidentWebSocketManager,
+    build_analysis_event_payload,
+    build_incident_event_payload,
+    get_ws_manager,
+)
 
 router = APIRouter(prefix="/incidents", tags=["incidents"])
 
@@ -95,6 +101,7 @@ def create_incident(
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     user: AuthenticatedUser = Depends(get_current_user),
     repository: IncidentRepository = Depends(get_repository),
+    ws_manager: IncidentWebSocketManager = Depends(get_ws_manager),
 ) -> IncidentResponse:
     """Create and persist a new engineering incident (supports optional ``Idempotency-Key``)."""
     role = require_org_membership(repository, user, payload.organization_id)
@@ -117,6 +124,13 @@ def create_incident(
             service_name=created.service_name,
             environment=created.environment,
         )
+        if not replayed:
+            ws_manager.publish_incident_event(
+                "incident.created",
+                organization_id=created.organization_id,
+                incident_id=created.incident_id,
+                payload=build_incident_event_payload(created),
+            )
         return sanitize_incident_for_role(created, role)
 
     created = repository.create_incident(user.user_id, payload)
@@ -126,6 +140,12 @@ def create_incident(
         organization_id=created.organization_id,
         service_name=created.service_name,
         environment=created.environment,
+    )
+    ws_manager.publish_incident_event(
+        "incident.created",
+        organization_id=created.organization_id,
+        incident_id=created.incident_id,
+        payload=build_incident_event_payload(created),
     )
     return sanitize_incident_for_role(created, role)
 
@@ -215,10 +235,38 @@ def analyze_incident(
     user: AuthenticatedUser = Depends(get_current_user),
     repository: IncidentRepository = Depends(get_repository),
     agent: IncidentAgentService = Depends(get_incident_agent),
+    ws_manager: IncidentWebSocketManager = Depends(get_ws_manager),
 ) -> AnalysisResponse:
     """Analyze an incident using Groq and (when enabled) Hindsight memory."""
     incident = _get_authorized_incident(incident_id, user, repository)
-    return agent.analyze_incident(incident, payload, user_id=user.user_id, persist=True)
+    analysis = agent.analyze_incident(incident, payload, user_id=user.user_id, persist=True)
+    refreshed = repository.get_incident(
+        incident.incident_id,
+        user_id=user.user_id,
+        organization_id=incident.organization_id,
+    )
+    effective_status = (
+        str(getattr(refreshed.status, "value", refreshed.status))
+        if refreshed is not None
+        else str(getattr(incident.status, "value", incident.status))
+    )
+    ws_manager.publish_incident_event(
+        "analysis.completed",
+        organization_id=incident.organization_id,
+        incident_id=incident.incident_id,
+        payload=build_analysis_event_payload(analysis, incident_status=effective_status),
+    )
+    if refreshed is not None and (
+        refreshed.status != incident.status
+        or refreshed.classified_severity != incident.classified_severity
+    ):
+        ws_manager.publish_incident_event(
+            "incident.updated",
+            organization_id=refreshed.organization_id,
+            incident_id=refreshed.incident_id,
+            payload=build_incident_event_payload(refreshed),
+        )
+    return analysis
 
 
 @router.post(
@@ -232,6 +280,7 @@ def submit_incident_feedback(
     user: AuthenticatedUser = Depends(get_current_user),
     repository: IncidentRepository = Depends(get_repository),
     agent: IncidentAgentService = Depends(get_incident_agent),
+    ws_manager: IncidentWebSocketManager = Depends(get_ws_manager),
 ) -> FeedbackResponse:
     """Submit engineer verification feedback and retain verified learning in Hindsight."""
     incident = _get_authorized_incident(incident_id, user, repository)
@@ -247,7 +296,20 @@ def submit_incident_feedback(
                 code="NOT_FOUND",
                 message="Referenced analysis was not found for this incident.",
             )
-    return agent.process_feedback(incident, user.user_id, payload)
+    feedback = agent.process_feedback(incident, user.user_id, payload)
+    refreshed = repository.get_incident(
+        incident.incident_id,
+        user_id=user.user_id,
+        organization_id=incident.organization_id,
+    )
+    if refreshed is not None and refreshed.status != incident.status:
+        ws_manager.publish_incident_event(
+            "incident.updated",
+            organization_id=refreshed.organization_id,
+            incident_id=refreshed.incident_id,
+            payload=build_incident_event_payload(refreshed),
+        )
+    return feedback
 
 
 @router.get("/{incident_id}/memories", response_model=IncidentMemoriesResponse)

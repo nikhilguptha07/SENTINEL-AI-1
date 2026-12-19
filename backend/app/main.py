@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 # Support running directly inside backend/ (e.g., `uvicorn app.main:app`) as well as repo root.
@@ -19,6 +22,18 @@ from backend.app.api.health import router as health_router  # noqa: E402
 from backend.app.api.router import api_v1_router  # noqa: E402
 from backend.app.core.config import get_settings  # noqa: E402
 from backend.app.core.errors import RequestIDMiddleware, register_exception_handlers  # noqa: E402
+from backend.app.services.ws_manager import get_ws_manager  # noqa: E402
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    manager = get_ws_manager()
+    manager.bind_loop(asyncio.get_running_loop())
+    try:
+        yield
+    finally:
+        await manager.close_all()
+        manager.clear_loop()
 
 
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
@@ -56,6 +71,7 @@ def create_app() -> FastAPI:
         docs_url=None if is_prod else "/docs",
         redoc_url=None if is_prod else "/redoc",
         openapi_url=None if is_prod else "/openapi.json",
+        lifespan=_lifespan,
     )
     app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(RequestIDMiddleware)

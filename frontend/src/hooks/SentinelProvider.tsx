@@ -30,6 +30,10 @@ import {
 import { INCIDENT_B_ID } from "@/services/mockApiAdapter";
 import { SentinelApiError } from "@/services/httpClient";
 import { SentinelService } from "@/services/sentinelService";
+import {
+  DEFAULT_REST_FALLBACK_POLL_MS,
+  IncidentWebSocketManager,
+} from "@/services/wsClient";
 import type {
   AdapterMode,
   AnalyzeIncidentRequest,
@@ -40,12 +44,14 @@ import type {
   IncidentAnalysisResponse,
   IncidentDetailResponse,
   IncidentMemoriesResponse,
+  IncidentRealtimeEvent,
   IncidentSummaryItem,
   MemoryReferenceItem,
   MessageProcessRequest,
   MessageProcessResponse,
   OperationalMetricsResponse,
   OrgContextStatus,
+  RealtimeConnectionState,
   SubmitFeedbackRequest,
   SubmitFeedbackResponse,
 } from "@/types/api";
@@ -93,6 +99,10 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
     const demo = readStoredDemoSession();
     return demo?.organizationId ? `sentinel-org-${demo.organizationId}` : null;
   });
+  const [realtimeStatus, setRealtimeStatus] = useState<RealtimeConnectionState>("idle");
+  const [realtimeLastEventAt, setRealtimeLastEventAt] = useState<string | null>(null);
+  const [realtimeEventCount, setRealtimeEventCount] = useState<number>(0);
+  const [realtimeError, setRealtimeError] = useState<string | null>(null);
   const [authLoading, setAuthLoading] = useState<boolean>(isSupabaseConfigured());
   const [authError, setAuthError] = useState<string | null>(null);
   const [sessionExpired, setSessionExpired] = useState<boolean>(false);
@@ -142,6 +152,9 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
   const mountedRef = useRef<boolean>(true);
   const incidentsRef = useRef<IncidentSummaryItem[]>(incidents);
   incidentsRef.current = incidents;
+  const incidentDetailsRef = useRef<Record<string, IncidentDetailResponse>>(incidentDetails);
+  incidentDetailsRef.current = incidentDetails;
+  const wsManagerRef = useRef<IncidentWebSocketManager | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -174,6 +187,12 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
     setOrgContextStatus("idle");
     setOrgContextMessage(null);
     setHindsightBankId(null);
+    wsManagerRef.current?.disconnect();
+    wsManagerRef.current = null;
+    setRealtimeStatus("idle");
+    setRealtimeLastEventAt(null);
+    setRealtimeEventCount(0);
+    setRealtimeError(null);
     setActionError(null);
     setActionLoading(false);
     setLoadingData(false);
@@ -735,6 +754,146 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
     [handleProtectedError, handleSessionExpired, service],
   );
 
+  const handleRealtimeEvent = useCallback(
+    (event: IncidentRealtimeEvent) => {
+      const activeUser = userRef.current;
+      if (
+        !mountedRef.current ||
+        !activeUser ||
+        activeUser.authSource !== "supabase" ||
+        !activeUser.organizationId ||
+        event.organization_id !== activeUser.organizationId
+      ) {
+        return;
+      }
+
+      setRealtimeLastEventAt(event.timestamp);
+      setRealtimeEventCount((prev) => prev + 1);
+
+      const p = event.payload;
+      if (event.type === "incident.created" || event.type === "incident.updated") {
+        setIncidents((prev) => {
+          const existing = prev.find((item) => item.incident_id === event.incident_id);
+          const merged: IncidentSummaryItem = {
+            incident_id: event.incident_id,
+            title: p.title ?? existing?.title ?? "Incident",
+            service_name: p.service_name ?? existing?.service_name ?? "unknown",
+            environment: p.environment ?? existing?.environment ?? "production",
+            severity: p.severity ?? existing?.severity ?? "medium",
+            status: p.status ?? existing?.status ?? "open",
+            created_at: p.created_at ?? existing?.created_at ?? event.timestamp,
+            updated_at: p.updated_at ?? event.timestamp,
+          };
+          const rest = prev.filter((item) => item.incident_id !== event.incident_id);
+          return [merged, ...rest];
+        });
+        if (
+          event.incident_id === selectedIncidentIdRef.current ||
+          event.incident_id in incidentDetailsRef.current
+        ) {
+          void loadIncidentDetail(event.incident_id);
+        }
+        return;
+      }
+
+      if (event.type === "analysis.completed") {
+        setIncidents((prev) =>
+          prev.map((item) =>
+            item.incident_id === event.incident_id
+              ? {
+                  ...item,
+                  severity: p.severity ?? item.severity,
+                  status: p.status ?? item.status,
+                  updated_at: event.timestamp,
+                }
+              : item,
+          ),
+        );
+        if (
+          event.incident_id === selectedIncidentIdRef.current ||
+          event.incident_id in incidentDetailsRef.current
+        ) {
+          void loadIncidentDetail(event.incident_id);
+        }
+      }
+    },
+    [loadIncidentDetail],
+  );
+
+  // Connect authenticated organization-scoped WebSocket when live Supabase session + org are ready.
+  useEffect(() => {
+    const canConnectWs =
+      sessionAuthorized &&
+      user?.authSource === "supabase" &&
+      Boolean(user.accessToken) &&
+      Boolean(user.organizationId) &&
+      adapterMode !== "mock" &&
+      dataOrigin !== "mock_adapter" &&
+      Boolean(resolveApiBaseUrl());
+
+    if (!canConnectWs || !user?.accessToken || !user.organizationId) {
+      wsManagerRef.current?.disconnect();
+      wsManagerRef.current = null;
+      setRealtimeStatus(adapterMode === "mock" || dataOrigin === "mock_adapter" ? "disconnected" : "idle");
+      return;
+    }
+
+    const manager = new IncidentWebSocketManager({
+      apiBaseUrl: resolveApiBaseUrl(),
+      organizationId: user.organizationId,
+      accessToken: user.accessToken,
+      onEvent: handleRealtimeEvent,
+      onStatusChange: (status, errMsg) => {
+        if (!mountedRef.current) return;
+        setRealtimeStatus(status);
+        setRealtimeError(errMsg ?? null);
+      },
+      onAuthRejected: () => {
+        if (!mountedRef.current) return;
+        // Re-check auth context via REST rather than aggressively logging out on transient WS race.
+        void refreshDashboard();
+      },
+    });
+    wsManagerRef.current = manager;
+    manager.connect();
+
+    return () => {
+      if (wsManagerRef.current === manager) {
+        wsManagerRef.current = null;
+      }
+      manager.disconnect();
+    };
+  }, [
+    adapterMode,
+    dataOrigin,
+    handleRealtimeEvent,
+    refreshDashboard,
+    sessionAuthorized,
+    user?.accessToken,
+    user?.authSource,
+    user?.organizationId,
+  ]);
+
+  // REST polling fallback whenever authenticated in live mode and WebSocket is not connected.
+  useEffect(() => {
+    const shouldPoll =
+      sessionAuthorized &&
+      user?.authSource === "supabase" &&
+      Boolean(user.organizationId) &&
+      adapterMode !== "mock" &&
+      (realtimeStatus === "fallback_polling" || realtimeStatus === "reconnecting");
+    if (!shouldPoll) return;
+
+    const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void refreshDashboard();
+    }, DEFAULT_REST_FALLBACK_POLL_MS);
+
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [adapterMode, realtimeStatus, refreshDashboard, sessionAuthorized, user?.authSource, user?.organizationId]);
+
   const createIncident = useCallback(
     async (
       payload: Omit<CreateIncidentRequest, "organization_id">,
@@ -1143,6 +1302,10 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
         orgContextStatus,
         orgContextMessage,
         hindsightBankId,
+        realtimeStatus,
+        realtimeLastEventAt,
+        realtimeEventCount,
+        realtimeError,
         authLoading,
         authError,
         sessionExpired,

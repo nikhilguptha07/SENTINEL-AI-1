@@ -37,16 +37,73 @@ import { formatTimestamp, shortId } from "@/lib/utils";
 import type { ConversationTurn, EnvironmentName, MessageProcessResponse } from "@/types/api";
 
 export function LiveMonitoringPage() {
-  const { incidents, dataOrigin, refreshDashboard, loadingData, setSelectedIncidentId, setActivePage } =
-    useSentinelStore();
+  const {
+    incidents,
+    dataOrigin,
+    hindsightBankId,
+    realtimeStatus,
+    realtimeLastEventAt,
+    realtimeEventCount,
+    realtimeError,
+    refreshDashboard,
+    loadingData,
+    setSelectedIncidentId,
+    setActivePage,
+  } = useSentinelStore();
+
+  const isMock = dataOrigin === "mock_adapter";
+  const indicatorTone: "online" | "warning" | "offline" = isMock
+    ? "warning"
+    : realtimeStatus === "connected"
+      ? "online"
+      : realtimeStatus === "connecting" ||
+          realtimeStatus === "reconnecting" ||
+          realtimeStatus === "fallback_polling"
+        ? "warning"
+        : "offline";
+
+  const indicatorLabel = isMock
+    ? "Mock Stream Active"
+    : realtimeStatus === "connected"
+      ? "WebSocket Live Connected"
+      : realtimeStatus === "connecting"
+        ? "WebSocket Connecting..."
+        : realtimeStatus === "reconnecting"
+          ? "Reconnecting (REST Fallback Active)"
+          : realtimeStatus === "fallback_polling"
+            ? "REST Polling Fallback Active"
+            : "Stream Disconnected";
 
   return (
     <div className="space-y-5">
-      <Alert variant="warning" title="WebSocket & Streaming Endpoint Pending Backend Integration">
-        Live Monitoring currently polls REST endpoints (`/api/v1/incidents`, `/health`) via the
-        active {dataOrigin === "live_backend" ? "Live Backend" : "Mock Demo Adapter"}. WebSocket
-        push streams will connect automatically once implemented in <code>backend/</code>.
-      </Alert>
+      {!isMock && realtimeStatus === "connected" ? (
+        <Alert variant="success" title="Organization-Scoped WebSocket Stream Connected">
+          Receiving real-time <code>incident.created</code>, <code>incident.updated</code>, and{" "}
+          <code>analysis.completed</code> events for{" "}
+          <code className="font-mono">{hindsightBankId ?? "your organization"}</code>. REST polling
+          remains available as automatic fallback.
+          {realtimeEventCount > 0 && realtimeLastEventAt
+            ? ` (${realtimeEventCount} event(s) received · last at ${formatTimestamp(realtimeLastEventAt)})`
+            : ""}
+        </Alert>
+      ) : (
+        <Alert
+          variant={realtimeError ? "warning" : "info"}
+          title={
+            isMock
+              ? "Local Mock Demo Stream"
+              : realtimeStatus === "fallback_polling"
+                ? "REST Polling Fallback Active"
+                : "WebSocket Connection Status"
+          }
+        >
+          {isMock
+            ? "Displaying Mock Demo Adapter data. Connect to the live FastAPI backend with a verified Supabase organization to stream real-time WebSocket events."
+            : realtimeError
+              ? `${realtimeError} Falling back to periodic REST polling (/api/v1/incidents).`
+              : "Connecting to authenticated WebSocket stream (/api/v1/ws/incidents) with automatic REST polling fallback."}
+        </Alert>
+      )}
 
       <Card variant="elevated">
         <CardHeader className="flex-row flex-wrap items-center justify-between gap-3 space-y-0">
@@ -55,13 +112,12 @@ export function LiveMonitoringPage() {
               <Radio className="h-4 w-4 text-accent" aria-hidden="true" />
               <span>Active Incident Stream</span>
             </CardTitle>
-            <CardDescription>Monitor open, investigating, and resolved incidents across services</CardDescription>
+            <CardDescription>
+              Monitor open, investigating, and resolved incidents across services
+            </CardDescription>
           </div>
           <div className="flex items-center gap-3">
-            <StatusIndicator
-              tone={dataOrigin === "live_backend" ? "online" : "warning"}
-              label={dataOrigin === "live_backend" ? "REST Poll Connected" : "Mock Stream Active"}
-            />
+            <StatusIndicator tone={indicatorTone} label={indicatorLabel} />
             <Button size="sm" variant="glass" loading={loadingData} onClick={() => void refreshDashboard()}>
               Refresh Stream
             </Button>

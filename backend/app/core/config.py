@@ -119,6 +119,37 @@ class Settings(BaseSettings):
         alias="STORAGE_BACKEND_MODE",
     )
 
+    ws_heartbeat_interval_seconds: float = Field(
+        default=25.0,
+        alias="WS_HEARTBEAT_INTERVAL_SECONDS",
+        ge=0.05,
+        le=120.0,
+    )
+    ws_heartbeat_timeout_seconds: float = Field(
+        default=60.0,
+        alias="WS_HEARTBEAT_TIMEOUT_SECONDS",
+        ge=0.1,
+        le=300.0,
+    )
+    ws_revalidate_interval_seconds: float = Field(
+        default=300.0,
+        alias="WS_REVALIDATE_INTERVAL_SECONDS",
+        ge=1.0,
+        le=3600.0,
+    )
+    ws_max_connections_per_org: int = Field(
+        default=50,
+        alias="WS_MAX_CONNECTIONS_PER_ORG",
+        ge=1,
+        le=1000,
+    )
+    ws_max_total_connections: int = Field(
+        default=500,
+        alias="WS_MAX_TOTAL_CONNECTIONS",
+        ge=1,
+        le=10000,
+    )
+
     model_config = SettingsConfigDict(
         env_file=str(_BACKEND_ENV_FILE),
         env_file_encoding="utf-8",
