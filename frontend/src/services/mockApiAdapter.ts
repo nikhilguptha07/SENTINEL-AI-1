@@ -26,6 +26,7 @@ import type {
   OrganizationInvitationsResponse,
   OrganizationMemberItem,
   OrganizationMembershipItem,
+  OrganizationMemoryStatusResponse,
   OrganizationMembersResponse,
   RecalledMemory,
   RemoveMemberResponse,
@@ -1127,5 +1128,16 @@ export class MockSentinelApiClient implements SentinelApiClient {
       501,
       "LIVE_BACKEND_REQUIRED",
     );
+  }
+
+  async getOrganizationMemoryStatus(
+    organizationId: string,
+  ): Promise<OrganizationMemoryStatusResponse> {
+    return {
+      bank_id: `sentinel-org-${organizationId}`,
+      provider_key_configured: false,
+      bank_exists: null,
+      checked_at: new Date().toISOString(),
+    };
   }
 }

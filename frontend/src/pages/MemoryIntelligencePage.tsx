@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Brain, CheckCircle2, Lock, RefreshCw, ShieldAlert } from "lucide-react";
 import { EmptyState } from "@/components/common/EmptyState";
 import { EvidenceCard } from "@/components/shared/EvidenceCard";
@@ -9,6 +9,13 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Select } from "@/components/ui/select";
 import { useSentinelStore } from "@/hooks/useSentinelStore";
 import { formatTimestamp, shortId } from "@/lib/utils";
+import {
+  createMemoryBankStatusController,
+  createMemoryBankStatusState,
+  expectedOrgBankId,
+  getMemoryBankStatusPresentation,
+  isBankStatusForOrganization,
+} from "@/pages/memoryBankStatus";
 
 function formatMemoryStatusLabel(status: string | null | undefined): string {
   if (!status) return "Not requested";
@@ -37,6 +44,7 @@ export function MemoryIntelligencePage() {
     memoryBankIdByIncident,
     liveMemoryByIncident,
     refreshIncidentMemories,
+    getOrganizationMemoryStatus,
     incidents,
     incidentDetails,
     metrics,
@@ -46,11 +54,45 @@ export function MemoryIntelligencePage() {
   } = useSentinelStore();
 
   const [refreshingLive, setRefreshingLive] = useState(false);
+  const [bankStatusState, setBankStatusState] = useState(() => createMemoryBankStatusState());
+  const bankStatusControllerRef = useRef<ReturnType<typeof createMemoryBankStatusController> | null>(
+    null,
+  );
+
+  const activeOrgId = user?.organizationId?.trim() ?? "";
+  const expectedBankId = expectedOrgBankId(activeOrgId);
+
+  const loadBankStatus = useCallback(async () => {
+    const controller = bankStatusControllerRef.current;
+    if (!controller) return;
+    await controller.load(activeOrgId, orgContextStatus, getOrganizationMemoryStatus);
+  }, [activeOrgId, getOrganizationMemoryStatus, orgContextStatus]);
+
+  useEffect(() => {
+    if (!bankStatusControllerRef.current) {
+      bankStatusControllerRef.current = createMemoryBankStatusController(setBankStatusState);
+    }
+    const controller = bankStatusControllerRef.current;
+    void controller.load(activeOrgId, orgContextStatus, getOrganizationMemoryStatus);
+    return () => {
+      controller.cancel();
+    };
+  }, [activeOrgId, getOrganizationMemoryStatus, orgContextStatus]);
+
+  const visibleBankStatus = isBankStatusForOrganization(bankStatusState.status, activeOrgId)
+    ? bankStatusState.status
+    : null;
+  const visibleBankStatusLoading =
+    bankStatusState.activeOrgId === activeOrgId ? bankStatusState.loading : false;
+  const visibleBankStatusError =
+    bankStatusState.activeOrgId === activeOrgId ? bankStatusState.fetchError : null;
 
   const resolvedBankId =
+    visibleBankStatus?.bank_id ||
+    (hindsightBankId && hindsightBankId === expectedBankId ? hindsightBankId : "") ||
+    expectedBankId ||
     memoryBankIdByIncident[selectedIncidentId] ||
-    hindsightBankId ||
-    (user?.organizationId ? `sentinel-org-${user.organizationId}` : "");
+    "";
   const bankId =
     resolvedBankId ||
     (orgContextStatus === "missing_membership"
@@ -58,6 +100,13 @@ export function MemoryIntelligencePage() {
       : orgContextStatus === "lookup_error"
         ? "Unavailable — membership lookup failed"
         : "Unavailable (organization context not resolved)");
+  const bankStatusView = getMemoryBankStatusPresentation({
+    hasOrganization: orgContextStatus === "resolved" && Boolean(activeOrgId),
+    loading: visibleBankStatusLoading,
+    status: visibleBankStatus,
+    fetchError: visibleBankStatusError,
+    healthHindsightConfigured: backendHealth ? backendHealth.checks.hindsight_configured : null,
+  });
   const allMemories = Object.entries(memoriesByIncident).flatMap(([incId, items]) =>
     items.map((item) => ({ ...item, incident_id: item.incident_id ?? incId })),
   );
@@ -130,20 +179,39 @@ export function MemoryIntelligencePage() {
         </Alert>
       ) : null}
 
-      <Alert variant="info" title="Organization-Scoped Hindsight Memory Bank">
-        Memories are isolated per tenant under bank <code className="font-mono">{bankId}</code>.
-        {backendHealth ? (
-          <>
-            {" "}
-            Hindsight provider status:{" "}
-            <strong>
-              {backendHealth.checks.hindsight_configured ? "Configured" : "Not configured"}
-            </strong>
-            .
-          </>
-        ) : null}{" "}
-        Secrets, API tokens, and customer PII are redacted before Hindsight Retain, and unverified
-        hypotheses are never stored as confirmed root causes.
+      <Alert variant={bankStatusView.tone} title="Organization-Scoped Hindsight Memory Bank">
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+          <div className="space-y-1">
+            <p>
+              Memories are isolated per tenant under bank{" "}
+              <code className="font-mono">{bankId}</code>. Hindsight bank status:{" "}
+              <strong>{bankStatusView.label}</strong>.
+            </p>
+            <p className="text-xs opacity-90">
+              {bankStatusView.detail}
+              {visibleBankStatus?.checked_at
+                ? ` Last checked: ${formatTimestamp(visibleBankStatus.checked_at)}.`
+                : ""}{" "}
+              Secrets, API tokens, and customer PII are redacted before Hindsight Retain, and
+              unverified hypotheses are never stored as confirmed root causes.
+            </p>
+          </div>
+          {orgContextStatus === "resolved" && activeOrgId ? (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={visibleBankStatusLoading}
+              onClick={() => void loadBankStatus()}
+              className="shrink-0"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${visibleBankStatusLoading ? "animate-spin" : ""}`}
+                aria-hidden="true"
+              />
+              <span>{visibleBankStatusLoading ? "Checking..." : "Refresh status"}</span>
+            </Button>
+          ) : null}
+        </div>
       </Alert>
 
       <div className="grid gap-4 sm:grid-cols-3">

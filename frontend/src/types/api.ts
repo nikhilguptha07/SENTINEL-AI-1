@@ -445,3 +445,16 @@ export interface RemoveMemberResponse {
   removed_role: OrgRole;
   removed: boolean;
 }
+
+export interface OrganizationMemoryStatusResponse {
+  bank_id: string;
+  provider_key_configured: boolean;
+  bank_exists: boolean | null;
+  checked_at: string;
+}
+
+export type OrganizationMemoryStatusFetchResult =
+  | { kind: "ok"; data: OrganizationMemoryStatusResponse }
+  | { kind: "forbidden" }
+  | { kind: "unauthorized" }
+  | { kind: "error" };

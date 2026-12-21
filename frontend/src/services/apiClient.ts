@@ -22,6 +22,7 @@ import type {
   OrganizationInvitationItem,
   OrganizationInvitationsResponse,
   OrganizationMembershipItem,
+  OrganizationMemoryStatusResponse,
   OrganizationMembersResponse,
   RemoveMemberResponse,
   Severity,
@@ -88,6 +89,7 @@ export interface SentinelApiClient {
   ): Promise<UpdateMemberRoleResponse>;
   removeMember(organizationId: string, memberUserId: string): Promise<RemoveMemberResponse>;
   createPersonalWorkspace(name?: string): Promise<OrganizationMembershipItem>;
+  getOrganizationMemoryStatus(organizationId: string): Promise<OrganizationMemoryStatusResponse>;
 }
 
 function assertContract(condition: boolean, endpoint: string): void {
@@ -371,6 +373,23 @@ export class HttpSentinelApiClient implements SentinelApiClient {
     assertContract(
       typeof obj.organization_id === "string" && typeof obj.hindsight_bank_id === "string",
       "POST /api/v1/organizations/personal",
+    );
+    return data;
+  }
+
+  async getOrganizationMemoryStatus(
+    organizationId: string,
+  ): Promise<OrganizationMemoryStatusResponse> {
+    const { data } = await this.http.get<OrganizationMemoryStatusResponse>(
+      `/api/v1/organizations/${encodeURIComponent(organizationId)}/memory-status`,
+    );
+    const obj = assertJsonObject(data, "/api/v1/organizations/{id}/memory-status");
+    assertContract(
+      typeof obj.bank_id === "string" &&
+        typeof obj.provider_key_configured === "boolean" &&
+        (obj.bank_exists === null || typeof obj.bank_exists === "boolean") &&
+        typeof obj.checked_at === "string",
+      "GET /api/v1/organizations/{id}/memory-status",
     );
     return data;
   }

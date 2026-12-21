@@ -81,6 +81,7 @@ function makeContext(overrides: Partial<SentinelContextValue> = {}): SentinelCon
     updateMemberRole: async () => null,
     removeMember: async () => null,
     createPersonalWorkspace: async () => null,
+    getOrganizationMemoryStatus: async () => ({ kind: "error" }),
     resetMockDemo: async () => {},
     ...overrides,
   };

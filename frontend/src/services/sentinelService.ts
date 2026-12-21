@@ -29,6 +29,7 @@ import type {
   OrganizationInvitationItem,
   OrganizationInvitationsResponse,
   OrganizationMembershipItem,
+  OrganizationMemoryStatusResponse,
   OrganizationMembersResponse,
   RemoveMemberResponse,
   SubmitFeedbackRequest,
@@ -262,5 +263,11 @@ export class SentinelService {
     name?: string,
   ): Promise<ServiceCallResult<OrganizationMembershipItem>> {
     return this.execute((c) => c.createPersonalWorkspace(name), { isMutation: true });
+  }
+
+  getOrganizationMemoryStatus(
+    organizationId: string,
+  ): Promise<ServiceCallResult<OrganizationMemoryStatusResponse>> {
+    return this.execute((c) => c.getOrganizationMemoryStatus(organizationId));
   }
 }

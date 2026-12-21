@@ -21,6 +21,7 @@ import type {
   OrganizationMemberItem,
   OrganizationMembersResponse,
   OrganizationMembershipItem,
+  OrganizationMemoryStatusFetchResult,
   AcceptInvitationResponse,
   CreateInvitationRequest,
   CreateInvitationResponse,
@@ -144,6 +145,9 @@ export interface SentinelContextValue {
     organizationId?: string,
   ) => Promise<RemoveMemberResponse | null>;
   createPersonalWorkspace: (name?: string) => Promise<OrganizationMembershipItem | null>;
+  getOrganizationMemoryStatus: (
+    organizationId?: string,
+  ) => Promise<OrganizationMemoryStatusFetchResult>;
   resetMockDemo: () => Promise<void>;
 }
 

@@ -9,6 +9,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, status
 
 from backend.app.api.deps import (
+    get_memory_adapter,
     get_repository,
     require_org_membership,
     require_org_role,
@@ -19,6 +20,7 @@ from backend.app.core.security import AuthenticatedUser, get_current_user
 from backend.app.repositories.base import IncidentRepository
 from backend.app.schemas.common import OrgRole
 from backend.app.schemas.context import OrganizationMembershipItem
+from backend.app.schemas.memories import OrganizationMemoryStatusResponse
 from backend.app.schemas.organizations import (
     AcceptInvitationRequest,
     AcceptInvitationResponse,
@@ -32,6 +34,7 @@ from backend.app.schemas.organizations import (
     UpdateMemberRoleRequest,
     UpdateMemberRoleResponse,
 )
+from backend.app.services.memory_adapter import MemoryAdapter
 from memory import build_org_bank_id
 
 router = APIRouter(tags=["organizations"])
@@ -337,4 +340,30 @@ def remove_organization_member(
         user_id=removed["user_id"],
         removed_role=removed["removed_role"],
         removed=True,
+    )
+
+
+@router.get(
+    "/organizations/{organization_id}/memory-status",
+    response_model=OrganizationMemoryStatusResponse,
+)
+def get_organization_memory_status(
+    organization_id: UUID,
+    user: AuthenticatedUser = Depends(get_current_user),
+    repository: IncidentRepository = Depends(get_repository),
+    memory_adapter: MemoryAdapter = Depends(get_memory_adapter),
+) -> OrganizationMemoryStatusResponse:
+    """Return cached read-only Hindsight bank existence status for one organization.
+
+    Strictly derives ``bank_id`` server-side from ``organization_id`` after verifying
+    caller membership; ignores any client-supplied bank identifier and never returns
+    other organizations' bank IDs or bank listings.
+    """
+    require_org_membership(repository, user, organization_id)
+    status_result = memory_adapter.get_bank_status(str(organization_id))
+    return OrganizationMemoryStatusResponse(
+        bank_id=status_result.bank_id,
+        provider_key_configured=status_result.provider_key_configured,
+        bank_exists=status_result.bank_exists,
+        checked_at=status_result.checked_at,
     )

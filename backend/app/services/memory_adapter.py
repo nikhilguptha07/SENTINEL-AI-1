@@ -26,6 +26,7 @@ from memory import (
     reflect_incident_patterns,
     retain_verified_feedback,
 )
+from memory.bank_status import BankStatusCache, BankStatusCheckResult, check_bank_exists
 from memory.feedback import format_feedback_narrative
 
 
@@ -34,6 +35,9 @@ class MemoryAdapter(Protocol):
 
     def bank_id_for_org(self, organization_id: str) -> str:
         """Return deterministic organization-scoped Hindsight bank identifier."""
+
+    def get_bank_status(self, organization_id: str) -> BankStatusCheckResult:
+        """Perform a cached read-only existence check for one organization's bank."""
 
     def recall(self, query: RecallQuery) -> RecallResult:
         """Recall relevant historical incidents for the organization."""
@@ -79,8 +83,10 @@ class HindsightMemoryAdapter:
         self,
         settings: Settings,
         client: HindsightMemoryClient | None = None,
+        status_cache: BankStatusCache | None = None,
     ) -> None:
         self._owns_client = client is None
+        self._status_cache = status_cache
         self._client = client or HindsightMemoryClient(
             api_key=settings.hindsight_api_key,
             base_url=settings.hindsight_base_url,
@@ -95,6 +101,14 @@ class HindsightMemoryAdapter:
 
     def bank_id_for_org(self, organization_id: str) -> str:
         return build_org_bank_id(organization_id)
+
+    def get_bank_status(self, organization_id: str) -> BankStatusCheckResult:
+        bank_id = self.bank_id_for_org(organization_id)
+        return check_bank_exists(
+            bank_id,
+            client=self._client,
+            cache=self._status_cache,
+        )
 
     def recall(self, query: RecallQuery) -> RecallResult:
         bank_id = self.bank_id_for_org(query.organization_id)
@@ -168,6 +182,15 @@ class MockMemoryAdapter:
 
     def bank_id_for_org(self, organization_id: str) -> str:
         return build_org_bank_id(organization_id)
+
+    def get_bank_status(self, organization_id: str) -> BankStatusCheckResult:
+        bank_id = self.bank_id_for_org(organization_id)
+        return BankStatusCheckResult(
+            bank_id=bank_id,
+            provider_key_configured=False,
+            bank_exists=None,
+            checked_at=datetime.now(timezone.utc),
+        )
 
     @staticmethod
     def _tokenize(text: str) -> set[str]:

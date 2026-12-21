@@ -84,3 +84,12 @@ class MetricsResponse(ContractModel):
     helpful_feedback_count: int = Field(ge=0)
     total_feedback_count: int = Field(ge=0)
     generated_at: datetime
+
+
+class OrganizationMemoryStatusResponse(ContractModel):
+    """Read-only Hindsight bank existence status for a single authorized organization."""
+
+    bank_id: str
+    provider_key_configured: bool
+    bank_exists: bool | None = None
+    checked_at: datetime

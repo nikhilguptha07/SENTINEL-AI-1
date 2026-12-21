@@ -35,6 +35,7 @@ import {
 } from "@/lib/supabase";
 import { INCIDENT_B_ID } from "@/services/mockApiAdapter";
 import { SentinelApiError } from "@/services/httpClient";
+import { classifyMemoryStatusError } from "@/pages/memoryBankStatus";
 import { SentinelService } from "@/services/sentinelService";
 import {
   DEFAULT_REST_FALLBACK_POLL_MS,
@@ -64,6 +65,7 @@ import type {
   OrganizationInvitationsResponse,
   OrganizationMembersResponse,
   OrganizationMembershipItem,
+  OrganizationMemoryStatusFetchResult,
   AcceptInvitationResponse,
   RealtimeConnectionState,
   RemoveMemberResponse,
@@ -1597,6 +1599,29 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
     [clearTenantCaches, handleProtectedError, refreshDashboard, service],
   );
 
+  const getOrganizationMemoryStatus = useCallback(
+    async (organizationId?: string): Promise<OrganizationMemoryStatusFetchResult> => {
+      const targetOrgId = organizationId?.trim() || userRef.current?.organizationId?.trim();
+      if (!targetOrgId) return { kind: "error" };
+      const epoch = sessionEpochRef.current;
+      try {
+        const res = await service.getOrganizationMemoryStatus(targetOrgId);
+        if (epoch !== sessionEpochRef.current) return { kind: "unauthorized" };
+        return { kind: "ok", data: res.data };
+      } catch (err) {
+        if (epoch !== sessionEpochRef.current) return { kind: "unauthorized" };
+        const errorKind = classifyMemoryStatusError(err);
+        if (errorKind === "unauthorized") {
+          handleSessionExpired(
+            "Your operator session expired or was revoked. Please sign in again.",
+          );
+        }
+        return { kind: errorKind };
+      }
+    },
+    [handleSessionExpired, service],
+  );
+
   const resetMockDemo = useCallback(async () => {
     if (!isAuthorizedSession(userRef.current, isDemoAuthAllowed())) return;
     service.mockClient.reset();
@@ -1661,6 +1686,7 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
         updateMemberRole,
         removeMember,
         createPersonalWorkspace,
+        getOrganizationMemoryStatus,
         resetMockDemo,
       }}
     >
