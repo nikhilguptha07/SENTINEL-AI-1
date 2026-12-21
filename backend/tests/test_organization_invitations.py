@@ -748,3 +748,249 @@ def test_supabase_repo_all_invitation_rpc_and_roster_paths() -> None:
     )
     assert fallback_roster[0].user_id == member_id
     assert fallback_roster[0].email is None
+
+
+def test_m01_m02_accept_rpc_lock_ordering_and_profile_row_lock() -> None:
+    """Verify forward-only migration 0007 fixes M-01/M-02 cleanly while preserving 0006 untouched."""
+    import re
+
+    repo_root = Path(__file__).resolve().parents[2]
+    migrations_dir = repo_root / "database" / "migrations"
+    migration_names = sorted(p.name for p in migrations_dir.glob("*.sql"))
+    assert "0006_organization_invitations.sql" in migration_names
+    assert "0007_harden_invitation_acceptance_concurrency.sql" in migration_names
+    assert migration_names.index("0006_organization_invitations.sql") < migration_names.index(
+        "0007_harden_invitation_acceptance_concurrency.sql"
+    )
+    assert migration_names[-1] == "0007_harden_invitation_acceptance_concurrency.sql"
+
+    mig_0006 = (migrations_dir / "0006_organization_invitations.sql").read_text(encoding="utf-8")
+    mig_0007 = (migrations_dir / "0007_harden_invitation_acceptance_concurrency.sql").read_text(
+        encoding="utf-8"
+    )
+
+    # Confirm 0006 remains the unmodified baseline definition (no M-01/M-02 backport into applied 0006).
+    assert "M-01:" not in mig_0006
+    assert "M-02:" not in mig_0006
+
+    # Verify 0007 exact function signature, return type, SECURITY DEFINER, search_path, and grants.
+    assert re.search(
+        r"create\s+or\s+replace\s+function\s+public\.accept_organization_invitation_atomic\s*\(\s*"
+        r"p_token_hash\s+text\s*,\s*p_user_id\s+uuid\s*,\s*p_user_email\s+text\s*\)\s*"
+        r"returns\s+jsonb\s+language\s+plpgsql\s+security\s+definer\s+"
+        r"set\s+search_path\s*=\s*public\s*,\s*pg_temp",
+        mig_0007,
+        flags=re.IGNORECASE,
+    ) is not None
+    assert (
+        "revoke all on function public.accept_organization_invitation_atomic(text, uuid, text) "
+        "from public, anon, authenticated;"
+    ) in mig_0007
+    assert (
+        "grant execute on function public.accept_organization_invitation_atomic(text, uuid, text) "
+        "to service_role;"
+    ) in mig_0007
+
+    # Static PL/pgSQL syntax check on 0007 (balanced IF/END IF, BEGIN/END, no FOR UPDATE in EXISTS).
+    assert re.search(r"select\s+exists\s*\([^;]*for\s+update", mig_0007, flags=re.IGNORECASE) is None
+    bodies = re.findall(r"as\s+\$\$(.*?)\$\$;", mig_0007, flags=re.IGNORECASE | re.DOTALL)
+    assert len(bodies) == 1
+    no_comments = re.sub(r"--[^\n]*", "", bodies[0])
+    no_strings = re.sub(r"'([^']|'')*'", "''", no_comments)
+    assert len(re.findall(r"(?<!end\s)\bif\b", no_strings, flags=re.IGNORECASE)) == len(
+        re.findall(r"\bend\s+if\s*;", no_strings, flags=re.IGNORECASE)
+    )
+    assert len(re.findall(r"\bbegin\b", no_strings, flags=re.IGNORECASE)) == len(
+        re.findall(r"\bend\s*;", no_strings, flags=re.IGNORECASE)
+    )
+
+    # Confirm 0007 contains only the forward-only replacement of accept_organization_invitation_atomic.
+    assert "create table" not in mig_0007.lower()
+    assert "alter table" not in mig_0007.lower()
+    assert "drop " not in mig_0007.lower()
+
+    # M-01: Unlocked org_id lookup -> lock organizations FOR UPDATE -> lock invitation FOR UPDATE.
+    unlocked_lookup = mig_0007.index("select i.organization_id")
+    org_lock = mig_0007.index(
+        "from public.organizations o\n     where o.id = v_org_id\n       for update;"
+    )
+    invite_lock = mig_0007.index(
+        "from public.organization_invitations i\n     where i.token_hash = p_token_hash\n       and i.organization_id = v_org_id\n       for update;"
+    )
+    email_check = mig_0007.index("if v_invite.email <> v_email then")
+    status_check = mig_0007.index("if v_invite.status = 'accepted' then")
+    assert unlocked_lookup < org_lock < invite_lock < email_check < status_check
+
+    # Confirm revoke in 0006 follows the same organizations -> organization_invitations lock order.
+    revoke_start = mig_0006.index("create or replace function public.revoke_organization_invitation_atomic")
+    revoke_end = mig_0006.index("create or replace function public.provision_personal_workspace_atomic")
+    revoke_body = mig_0006[revoke_start:revoke_end]
+    revoke_org_lock = revoke_body.index(
+        "from public.organizations o\n     where o.id = p_organization_id\n       for update;"
+    )
+    revoke_invite_lock = revoke_body.index("from public.organization_invitations i")
+    assert revoke_org_lock < revoke_invite_lock
+
+    # M-02: profiles row FOR UPDATE sits strictly after profile upsert and before member insert.
+    profile_upsert = mig_0007.index("insert into public.profiles (id, email)")
+    profile_lock = mig_0007.index(
+        "from public.profiles p\n     where p.id = p_user_id\n       for update;"
+    )
+    member_insert = mig_0007.index("insert into public.organization_members (organization_id, user_id, role)")
+    assert profile_upsert < profile_lock < member_insert
+
+    # Verify backend Python caller parameter names match 0007 verbatim.
+    repo_src = (repo_root / "backend" / "app" / "repositories" / "supabase_repo.py").read_text(
+        encoding="utf-8"
+    )
+    call_match = re.search(
+        r'"accept_organization_invitation_atomic"\s*,\s*\{([^}]+)\}',
+        repo_src,
+        flags=re.DOTALL,
+    )
+    assert call_match is not None
+    keys = re.findall(r'"(p_[a-z_]+)"\s*:', call_match.group(1))
+    assert keys == ["p_token_hash", "p_user_id", "p_user_email"]
+
+
+def test_m01_m02_concurrent_accept_vs_revoke_and_accept_vs_provision() -> None:
+    """Behavioral race checks ensuring single winning outcome for M-01 and M-02 scenarios."""
+    import threading
+
+    # M-01 scenario: concurrent accept and revoke on the exact same invitation.
+    repo, org_a, _org_b, owner_a, _admin_a, _member_a, _owner_b, invitee, _other = _setup_two_orgs()
+    raw_token = "m01-concurrent-token-1234567890abcdef"
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    created = repo.create_organization_invitation(
+        actor_user_id=owner_a.user_id,
+        organization_id=org_a,
+        email=invitee.email or "",
+        role="member",
+        token_hash=token_hash,
+    )
+    barrier_1 = threading.Barrier(2)
+    results_1: dict[str, tuple[str, int | str]] = {}
+
+    def _do_accept() -> None:
+        barrier_1.wait()
+        try:
+            res = repo.accept_organization_invitation(
+                token_hash=token_hash,
+                user_id=invitee.user_id,
+                user_email=invitee.email or "",
+            )
+            results_1["accept"] = ("ok", res["status"])
+        except AppError as exc:
+            results_1["accept"] = ("err", exc.code)
+
+    def _do_revoke() -> None:
+        barrier_1.wait()
+        try:
+            res = repo.revoke_organization_invitation(
+                actor_user_id=owner_a.user_id,
+                organization_id=org_a,
+                invitation_id=created.invitation_id,
+            )
+            results_1["revoke"] = ("ok", res.status)
+        except AppError as exc:
+            results_1["revoke"] = ("err", exc.code)
+
+    t1 = threading.Thread(target=_do_accept)
+    t2 = threading.Thread(target=_do_revoke)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+
+    ok_count = sum(1 for status, _ in results_1.values() if status == "ok")
+    assert ok_count == 1, f"Expected exactly 1 winner, got {results_1}"
+    if results_1["accept"][0] == "ok":
+        assert results_1["revoke"] == ("err", "INVITATION_NOT_PENDING")
+        assert repo.is_org_member(invitee.user_id, org_a)
+    else:
+        assert results_1["accept"] == ("err", "INVITATION_REVOKED")
+        assert not repo.is_org_member(invitee.user_id, org_a)
+
+    # M-02 scenario: accept vs personal workspace provisioning for a zero-org user.
+    repo2, org_a2, _org_b2, owner_a2, _admin_a2, _member_a2, _owner_b2, invitee2, _other2 = _setup_two_orgs()
+    raw_token2 = "m02-concurrent-token-1234567890abcdef"
+    token_hash2 = hashlib.sha256(raw_token2.encode("utf-8")).hexdigest()
+    repo2.create_organization_invitation(
+        actor_user_id=owner_a2.user_id,
+        organization_id=org_a2,
+        email=invitee2.email or "",
+        role="member",
+        token_hash=token_hash2,
+    )
+    # First confirm deterministic accept-then-provision refuses creating a second org.
+    accepted = repo2.accept_organization_invitation(
+        token_hash=token_hash2,
+        user_id=invitee2.user_id,
+        user_email=invitee2.email or "",
+    )
+    assert accepted["organization_id"] == org_a2
+    with pytest.raises(AppError) as prov_exc:
+        repo2.create_personal_workspace(
+            user_id=invitee2.user_id,
+            user_email=invitee2.email or "",
+            workspace_name="Should Not Create",
+        )
+    assert prov_exc.value.status_code == 409
+    assert prov_exc.value.code == "ALREADY_HAS_ORGANIZATION"
+    assert repo2.get_user_organization_ids(invitee2.user_id) == [org_a2]
+
+    # Also run a concurrent race between accept and provision on a fresh zero-org invitee.
+    repo3, org_a3, _org_b3, owner_a3, _admin_a3, _member_a3, _owner_b3, invitee3, _other3 = _setup_two_orgs()
+    raw_token3 = "m02-race-token-1234567890abcdefghij"
+    token_hash3 = hashlib.sha256(raw_token3.encode("utf-8")).hexdigest()
+    repo3.create_organization_invitation(
+        actor_user_id=owner_a3.user_id,
+        organization_id=org_a3,
+        email=invitee3.email or "",
+        role="member",
+        token_hash=token_hash3,
+    )
+    barrier_2 = threading.Barrier(2)
+    results_2: dict[str, tuple[str, str]] = {}
+
+    def _race_accept() -> None:
+        barrier_2.wait()
+        try:
+            repo3.accept_organization_invitation(
+                token_hash=token_hash3,
+                user_id=invitee3.user_id,
+                user_email=invitee3.email or "",
+            )
+            results_2["accept"] = ("ok", "accepted")
+        except AppError as exc:
+            results_2["accept"] = ("err", exc.code)
+
+    def _race_provision() -> None:
+        barrier_2.wait()
+        try:
+            repo3.create_personal_workspace(
+                user_id=invitee3.user_id,
+                user_email=invitee3.email or "",
+                workspace_name="Race Workspace",
+            )
+            results_2["provision"] = ("ok", "created")
+        except AppError as exc:
+            results_2["provision"] = ("err", exc.code)
+
+    t3 = threading.Thread(target=_race_accept)
+    t4 = threading.Thread(target=_race_provision)
+    t3.start()
+    t4.start()
+    t3.join(timeout=5)
+    t4.join(timeout=5)
+
+    # Either accept won (provision rejected with 409 -> 1 org), or provision committed first
+    # (accept still safely joined existing invited org, zero error/deadlock).
+    orgs_after = repo3.get_user_organization_ids(invitee3.user_id)
+    assert org_a3 in orgs_after
+    if results_2["provision"][0] == "err":
+        assert results_2["provision"] == ("err", "ALREADY_HAS_ORGANIZATION")
+        assert orgs_after == [org_a3]
+    else:
+        assert results_2["accept"] == ("ok", "accepted")
+        assert len(orgs_after) == 2
