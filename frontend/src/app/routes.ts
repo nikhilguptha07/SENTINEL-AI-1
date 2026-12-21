@@ -14,6 +14,7 @@ export const PAGE_TO_PATH: Record<AppPage, string> = {
   assets: "/assets",
   reports: "/reports",
   simulations: "/simulations",
+  team: "/team",
   auth: "/auth",
   settings: "/settings",
 };

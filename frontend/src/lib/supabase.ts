@@ -210,6 +210,7 @@ export interface SignUpMetadataOptions {
   fullName: string;
   organizationName?: string;
   joinDemoOrg?: boolean;
+  inviteToken?: string;
   envOverride?: AuthEnvFlags;
 }
 
@@ -217,6 +218,7 @@ export interface SignUpUserMetadata {
   full_name: string;
   organization_name?: string;
   organization_id?: string;
+  invite_token?: string;
   is_demo: boolean;
 }
 
@@ -263,6 +265,12 @@ export function buildSignUpMetadata(options: SignUpMetadataOptions): SignUpUserM
 
   if (trimmedOrg) {
     metadata.organization_name = trimmedOrg;
+  }
+
+  const trimmedInviteToken = options.inviteToken?.trim();
+  if (trimmedInviteToken) {
+    metadata.invite_token = trimmedInviteToken;
+    return metadata;
   }
 
   if (allowDemoJoin) {

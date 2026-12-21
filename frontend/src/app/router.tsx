@@ -45,6 +45,12 @@ const SimulationLabPage = lazy(() =>
   import("@/features/simulation-lab").then((m) => ({ default: m.SimulationLabPage })),
 );
 const AuthPage = lazy(() => import("@/pages/AuthPage").then((m) => ({ default: m.AuthPage })));
+const TeamManagementPage = lazy(() =>
+  import("@/pages/TeamManagementPage").then((m) => ({ default: m.TeamManagementPage })),
+);
+const AcceptInvitePage = lazy(() =>
+  import("@/pages/AcceptInvitePage").then((m) => ({ default: m.AcceptInvitePage })),
+);
 const SettingsPage = lazy(() =>
   import("@/pages/SettingsPage").then((m) => ({ default: m.SettingsPage })),
 );
@@ -93,6 +99,15 @@ export function AppRoutes() {
         element={
           <Suspense fallback={<RouteLoadingFallback />}>
             <AuthPage />
+          </Suspense>
+        }
+      />
+      <Route path="/team" element={<ConsoleView Component={TeamManagementPage} />} />
+      <Route
+        path="/invite/:token"
+        element={
+          <Suspense fallback={<RouteLoadingFallback />}>
+            <AcceptInvitePage />
           </Suspense>
         }
       />

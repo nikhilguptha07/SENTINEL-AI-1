@@ -24,6 +24,7 @@ class AuthenticatedUser:
     user_id: UUID
     email: str | None = None
     access_token: str = field(default="", repr=False)
+    email_verified: bool = True
 
 
 class AuthVerifier(Protocol):
@@ -169,10 +170,12 @@ class SupabaseAuthVerifier:
                 message="Authentication token did not contain a valid user identifier.",
             ) from None
 
+        email_verified = bool(data.get("email_confirmed_at") or data.get("confirmed_at"))
         return AuthenticatedUser(
             user_id=user_id,
             email=data.get("email"),
             access_token=token,
+            email_verified=email_verified,
         )
 
 

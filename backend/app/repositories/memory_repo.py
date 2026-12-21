@@ -30,6 +30,7 @@ from backend.app.schemas.feedback import (
 )
 from backend.app.schemas.incidents import IncidentCreateRequest, IncidentListItem, IncidentResponse
 from backend.app.schemas.memories import MemoryReferenceItem, MetricsResponse, SeverityBreakdown
+from backend.app.schemas.organizations import OrganizationInvitationItem, OrganizationMemberItem
 from memory import build_org_bank_id
 
 
@@ -41,6 +42,10 @@ class InMemoryIncidentRepository:
         self._memberships: dict[UUID, set[UUID]] = {}
         self._member_roles: dict[tuple[UUID, UUID], str] = {}
         self._org_metadata: dict[UUID, tuple[str | None, bool]] = {}
+        self._user_profiles: dict[UUID, dict[str, Any]] = {}
+        self._member_joined_at: dict[tuple[UUID, UUID], datetime] = {}
+        self._invitations_by_id: dict[UUID, dict[str, Any]] = {}
+        self._invitation_id_by_token_hash: dict[str, UUID] = {}
         self._incidents: dict[UUID, IncidentResponse] = {}
         self._analyses: dict[UUID, AnalysisResponse] = {}
         self._analysis_orgs: dict[UUID, UUID] = {}
@@ -57,6 +62,22 @@ class InMemoryIncidentRepository:
         self._retention_job_by_feedback: dict[UUID, UUID] = {}
         self._incident_idempotency: dict[tuple[UUID, str], tuple[str, UUID, datetime]] = {}
 
+    def register_user_profile(
+        self,
+        user_id: UUID,
+        *,
+        email: str,
+        full_name: str | None = None,
+        avatar_url: str | None = None,
+    ) -> None:
+        """Register a user profile for offline team management tests."""
+        with self._lock:
+            self._user_profiles[user_id] = {
+                "email": email.strip().lower(),
+                "full_name": full_name,
+                "avatar_url": avatar_url,
+            }
+
     def add_membership(
         self,
         user_id: UUID,
@@ -65,14 +86,28 @@ class InMemoryIncidentRepository:
         *,
         name: str | None = None,
         is_demo: bool = False,
+        email: str | None = None,
+        full_name: str | None = None,
     ) -> None:
         """Register an organization membership with server-validated role."""
         validated_role = OrgRole(role).value
         with self._lock:
             self._memberships.setdefault(user_id, set()).add(organization_id)
             self._member_roles[(user_id, organization_id)] = validated_role
-            if name is not None or is_demo:
-                self._org_metadata[organization_id] = (name, is_demo)
+            self._member_joined_at.setdefault((user_id, organization_id), utc_now())
+            if name is not None or is_demo or organization_id not in self._org_metadata:
+                existing_name, existing_demo = self._org_metadata.get(organization_id, (None, False))
+                self._org_metadata[organization_id] = (
+                    name if name is not None else existing_name,
+                    is_demo or existing_demo,
+                )
+            if email is not None or full_name is not None:
+                prev = self._user_profiles.get(user_id, {})
+                self._user_profiles[user_id] = {
+                    "email": email.strip().lower() if email is not None else prev.get("email"),
+                    "full_name": full_name if full_name is not None else prev.get("full_name"),
+                    "avatar_url": prev.get("avatar_url"),
+                }
 
     def is_org_member(self, user_id: UUID, organization_id: UUID) -> bool:
         return self.get_org_member_role(user_id, organization_id) is not None
@@ -944,3 +979,345 @@ class InMemoryIncidentRepository:
                 total_feedback_count=len(org_feedback),
                 generated_at=utc_now(),
             )
+
+    @staticmethod
+    def _invitation_item_from_dict(record: dict[str, Any]) -> OrganizationInvitationItem:
+        return OrganizationInvitationItem(
+            invitation_id=record["id"],
+            organization_id=record["organization_id"],
+            email=record["email"],
+            role=record["role"],
+            status=record["status"],
+            invited_by=record.get("invited_by"),
+            accepted_by=record.get("accepted_by"),
+            accepted_at=record.get("accepted_at"),
+            revoked_by=record.get("revoked_by"),
+            revoked_at=record.get("revoked_at"),
+            expires_at=record["expires_at"],
+            created_at=record["created_at"],
+        )
+
+    def _expire_stale_invitations_locked(self, organization_id: UUID, current_time: datetime) -> None:
+        for rec in self._invitations_by_id.values():
+            if (
+                rec["organization_id"] == organization_id
+                and rec["status"] == "pending"
+                and rec["expires_at"] <= current_time
+            ):
+                rec["status"] = "expired"
+
+    def create_organization_invitation(
+        self,
+        *,
+        actor_user_id: UUID,
+        organization_id: UUID,
+        email: str,
+        role: str,
+        token_hash: str,
+        ttl_seconds: int = 259200,
+        now: datetime | None = None,
+    ) -> OrganizationInvitationItem:
+        normalized_email = email.strip().lower()
+        normalized_role = role.strip().lower()
+        current_time = now or utc_now()
+        bounded_ttl = max(3600, min(int(ttl_seconds), 1209600))
+
+        with self._lock:
+            actor_role = self.get_org_member_role(actor_user_id, organization_id)
+            if actor_role not in (OrgRole.OWNER.value, OrgRole.ADMIN.value):
+                raise AppError(403, "FORBIDDEN", "Only organization owners and admins may invite members.")
+            if normalized_role not in (OrgRole.ADMIN.value, OrgRole.MEMBER.value):
+                raise AppError(422, "VALIDATION_ERROR", "Only admin or member roles can be invited.")
+            if actor_role == OrgRole.ADMIN.value and normalized_role != OrgRole.MEMBER.value:
+                raise AppError(403, "FORBIDDEN", "Organization admins may invite member roles only.")
+            if len(token_hash) != 64 or any(c not in "0123456789abcdef" for c in token_hash):
+                raise AppError(422, "VALIDATION_ERROR", "Invalid invitation token hash.")
+
+            for uid, orgs in self._memberships.items():
+                if organization_id in orgs:
+                    prof = self._user_profiles.get(uid, {})
+                    if (prof.get("email") or "").strip().lower() == normalized_email:
+                        raise AppError(
+                            409,
+                            "ALREADY_MEMBER",
+                            "A user with this email already belongs to this organization.",
+                        )
+
+            self._expire_stale_invitations_locked(organization_id, current_time)
+            for rec in self._invitations_by_id.values():
+                if (
+                    rec["organization_id"] == organization_id
+                    and rec["email"] == normalized_email
+                    and rec["status"] == "pending"
+                ):
+                    raise AppError(
+                        409,
+                        "DUPLICATE_INVITATION",
+                        "An active pending invitation already exists for this email in this organization.",
+                    )
+
+            invite_id = uuid4()
+            record: dict[str, Any] = {
+                "id": invite_id,
+                "organization_id": organization_id,
+                "email": normalized_email,
+                "role": normalized_role,
+                "token_hash": token_hash,
+                "status": "pending",
+                "invited_by": actor_user_id,
+                "accepted_by": None,
+                "accepted_at": None,
+                "revoked_by": None,
+                "revoked_at": None,
+                "expires_at": current_time + timedelta(seconds=bounded_ttl),
+                "created_at": current_time,
+            }
+            self._invitations_by_id[invite_id] = record
+            self._invitation_id_by_token_hash[token_hash] = invite_id
+            return self._invitation_item_from_dict(record)
+
+    def list_organization_invitations(
+        self,
+        *,
+        actor_user_id: UUID,
+        organization_id: UUID,
+        now: datetime | None = None,
+    ) -> list[OrganizationInvitationItem]:
+        current_time = now or utc_now()
+        with self._lock:
+            actor_role = self.get_org_member_role(actor_user_id, organization_id)
+            if actor_role not in (OrgRole.OWNER.value, OrgRole.ADMIN.value):
+                raise AppError(403, "FORBIDDEN", "Only organization owners and admins may view invitations.")
+            self._expire_stale_invitations_locked(organization_id, current_time)
+            pending = [
+                self._invitation_item_from_dict(rec)
+                for rec in self._invitations_by_id.values()
+                if rec["organization_id"] == organization_id and rec["status"] == "pending"
+            ]
+            pending.sort(key=lambda item: item.created_at, reverse=True)
+            return pending
+
+    def revoke_organization_invitation(
+        self,
+        *,
+        actor_user_id: UUID,
+        organization_id: UUID,
+        invitation_id: UUID,
+        now: datetime | None = None,
+    ) -> OrganizationInvitationItem:
+        current_time = now or utc_now()
+        with self._lock:
+            actor_role = self.get_org_member_role(actor_user_id, organization_id)
+            if actor_role not in (OrgRole.OWNER.value, OrgRole.ADMIN.value):
+                raise AppError(403, "FORBIDDEN", "Only organization owners and admins may revoke invitations.")
+            self._expire_stale_invitations_locked(organization_id, current_time)
+            rec = self._invitations_by_id.get(invitation_id)
+            if rec is None or rec["organization_id"] != organization_id:
+                raise AppError(404, "INVITATION_NOT_FOUND", "Invitation was not found in this organization.")
+            if actor_role == OrgRole.ADMIN.value and rec["role"] != OrgRole.MEMBER.value:
+                raise AppError(403, "FORBIDDEN", "Organization admins may revoke member invitations only.")
+            if rec["status"] == "expired" or (
+                rec["status"] == "pending" and rec["expires_at"] <= current_time
+            ):
+                raise AppError(410, "INVITATION_EXPIRED", "This invitation has already expired.")
+            if rec["status"] != "pending":
+                raise AppError(409, "INVITATION_NOT_PENDING", f"Invitation is already {rec['status']}.")
+            rec["status"] = "revoked"
+            rec["revoked_by"] = actor_user_id
+            rec["revoked_at"] = current_time
+            return self._invitation_item_from_dict(rec)
+
+    def accept_organization_invitation(
+        self,
+        *,
+        token_hash: str,
+        user_id: UUID,
+        user_email: str,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        normalized_email = user_email.strip().lower()
+        current_time = now or utc_now()
+        with self._lock:
+            invite_id = self._invitation_id_by_token_hash.get(token_hash)
+            rec = self._invitations_by_id.get(invite_id) if invite_id else None
+            if rec is None:
+                raise AppError(404, "INVITATION_NOT_FOUND", "Invitation was not found.")
+            if rec["email"] != normalized_email:
+                raise AppError(
+                    403,
+                    "INVITATION_EMAIL_MISMATCH",
+                    "This invitation does not match the signed-in email address.",
+                )
+            org_id = rec["organization_id"]
+            org_name, _is_demo = self._org_metadata.get(org_id, (None, False))
+
+            if rec["status"] == "accepted":
+                if rec["accepted_by"] == user_id:
+                    existing_role = self._member_roles.get((user_id, org_id), rec["role"])
+                    return {
+                        "replayed": True,
+                        "already_member": True,
+                        "invitation_id": rec["id"],
+                        "organization_id": org_id,
+                        "organization_name": org_name,
+                        "role": existing_role,
+                        "status": "accepted",
+                    }
+                raise AppError(409, "INVITATION_ALREADY_USED", "Invitation token has already been used.")
+
+            if rec["status"] == "revoked":
+                raise AppError(403, "INVITATION_REVOKED", "This invitation has been revoked.")
+
+            if rec["status"] == "expired" or rec["expires_at"] <= current_time:
+                raise AppError(410, "INVITATION_EXPIRED", "This invitation has expired.")
+
+            self._user_profiles.setdefault(
+                user_id,
+                {"email": normalized_email, "full_name": None, "avatar_url": None},
+            )
+            already_member = org_id in self._memberships.get(user_id, set())
+            if not already_member:
+                self._memberships.setdefault(user_id, set()).add(org_id)
+                self._member_roles[(user_id, org_id)] = rec["role"]
+                self._member_joined_at[(user_id, org_id)] = current_time
+            effective_role = self._member_roles.get((user_id, org_id), rec["role"])
+            rec["status"] = "accepted"
+            rec["accepted_by"] = user_id
+            rec["accepted_at"] = current_time
+            return {
+                "replayed": False,
+                "already_member": already_member,
+                "invitation_id": rec["id"],
+                "organization_id": org_id,
+                "organization_name": org_name,
+                "role": effective_role,
+                "status": "accepted",
+            }
+
+    def list_organization_members(
+        self,
+        *,
+        actor_user_id: UUID,
+        organization_id: UUID,
+        include_email: bool = False,
+    ) -> tuple[str | None, list[OrganizationMemberItem]]:
+        role_rank = {
+            OrgRole.OWNER.value: 3,
+            OrgRole.ADMIN.value: 2,
+            OrgRole.MEMBER.value: 1,
+        }
+        with self._lock:
+            self._require_org_member(actor_user_id, organization_id)
+            org_name, _is_demo = self._org_metadata.get(organization_id, (None, False))
+            items: list[OrganizationMemberItem] = []
+            for uid, orgs in self._memberships.items():
+                if organization_id not in orgs:
+                    continue
+                role = self._member_roles.get((uid, organization_id), OrgRole.MEMBER.value)
+                prof = self._user_profiles.get(uid, {})
+                items.append(
+                    OrganizationMemberItem(
+                        user_id=uid,
+                        full_name=prof.get("full_name"),
+                        email=prof.get("email") if include_email else None,
+                        avatar_url=prof.get("avatar_url"),
+                        role=role,
+                        joined_at=self._member_joined_at.get((uid, organization_id), utc_now()),
+                    )
+                )
+            items.sort(key=lambda item: (-role_rank.get(str(item.role), 0), str(item.user_id)))
+            return org_name, items
+
+    def update_org_member_role(
+        self,
+        *,
+        actor_user_id: UUID,
+        organization_id: UUID,
+        target_user_id: UUID,
+        new_role: str,
+    ) -> dict[str, Any]:
+        normalized_role = new_role.strip().lower()
+        with self._lock:
+            actor_role = self.get_org_member_role(actor_user_id, organization_id)
+            if actor_role != OrgRole.OWNER.value:
+                raise AppError(403, "FORBIDDEN", "Only the organization owner may update member roles.")
+            if normalized_role not in (OrgRole.ADMIN.value, OrgRole.MEMBER.value):
+                raise AppError(422, "VALIDATION_ERROR", "Role must be admin or member.")
+            target_role = self.get_org_member_role(target_user_id, organization_id)
+            if target_role is None:
+                raise AppError(404, "MEMBER_NOT_FOUND", "Target user is not a member of this organization.")
+            if target_role == OrgRole.OWNER.value:
+                raise AppError(409, "LAST_OWNER_PROTECTED", "The organization owner cannot be demoted.")
+            self._member_roles[(target_user_id, organization_id)] = normalized_role
+            return {
+                "organization_id": organization_id,
+                "user_id": target_user_id,
+                "role": normalized_role,
+                "joined_at": self._member_joined_at.get((target_user_id, organization_id), utc_now()).isoformat(),
+            }
+
+    def remove_org_member(
+        self,
+        *,
+        actor_user_id: UUID,
+        organization_id: UUID,
+        target_user_id: UUID,
+    ) -> dict[str, Any]:
+        with self._lock:
+            actor_role = self.get_org_member_role(actor_user_id, organization_id)
+            if actor_role not in (OrgRole.OWNER.value, OrgRole.ADMIN.value):
+                raise AppError(403, "FORBIDDEN", "Only organization owners and admins may remove members.")
+            target_role = self.get_org_member_role(target_user_id, organization_id)
+            if target_role is None:
+                raise AppError(404, "MEMBER_NOT_FOUND", "Target user is not a member of this organization.")
+            if actor_role == OrgRole.ADMIN.value and target_role != OrgRole.MEMBER.value:
+                raise AppError(403, "FORBIDDEN", "Organization admins may remove member roles only.")
+            if target_role == OrgRole.OWNER.value:
+                raise AppError(409, "LAST_OWNER_PROTECTED", "The organization owner cannot be removed.")
+            self._memberships[target_user_id].discard(organization_id)
+            self._member_roles.pop((target_user_id, organization_id), None)
+            self._member_joined_at.pop((target_user_id, organization_id), None)
+            return {
+                "organization_id": organization_id,
+                "user_id": target_user_id,
+                "removed_role": target_role,
+                "removed": True,
+            }
+
+    def create_personal_workspace(
+        self,
+        *,
+        user_id: UUID,
+        user_email: str,
+        workspace_name: str | None = None,
+    ) -> dict[str, Any]:
+        normalized_email = user_email.strip().lower()
+        if not normalized_email:
+            raise AppError(403, "EMAIL_REQUIRED", "A verified email address is required.")
+        with self._lock:
+            if self._memberships.get(user_id):
+                raise AppError(
+                    409,
+                    "ALREADY_HAS_ORGANIZATION",
+                    "Your account already belongs to an organization.",
+                )
+            org_id = uuid4()
+            cleaned_name = (workspace_name or "").strip() or f"{normalized_email.split('@', 1)[0]} Workspace"
+            cleaned_name = cleaned_name[:120]
+            if len(cleaned_name) < 2:
+                cleaned_name = "SENTINEL Workspace"
+            self._user_profiles.setdefault(
+                user_id,
+                {"email": normalized_email, "full_name": normalized_email.split("@", 1)[0], "avatar_url": None},
+            )
+            self._memberships.setdefault(user_id, set()).add(org_id)
+            self._member_roles[(user_id, org_id)] = OrgRole.OWNER.value
+            self._member_joined_at[(user_id, org_id)] = utc_now()
+            self._org_metadata[org_id] = (cleaned_name, False)
+            return {
+                "organization_id": org_id,
+                "name": cleaned_name,
+                "role": OrgRole.OWNER.value,
+                "is_demo": False,
+                "hindsight_bank_id": build_org_bank_id(str(org_id)),
+            }

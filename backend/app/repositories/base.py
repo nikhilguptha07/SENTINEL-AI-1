@@ -14,6 +14,7 @@ from backend.app.schemas.feedback import (
 )
 from backend.app.schemas.incidents import IncidentCreateRequest, IncidentListItem, IncidentResponse
 from backend.app.schemas.memories import MemoryReferenceItem, MetricsResponse
+from backend.app.schemas.organizations import OrganizationInvitationItem, OrganizationMemberItem
 
 
 class IncidentRepository(Protocol):
@@ -257,3 +258,82 @@ class IncidentRepository(Protocol):
         user_id: UUID,
     ) -> MetricsResponse:
         """Compute organization-scoped operational metrics strictly from stored records."""
+
+    def create_organization_invitation(
+        self,
+        *,
+        actor_user_id: UUID,
+        organization_id: UUID,
+        email: str,
+        role: str,
+        token_hash: str,
+        ttl_seconds: int = 259200,
+        now: datetime | None = None,
+    ) -> OrganizationInvitationItem:
+        """Create a pending single-use organization invitation storing only ``token_hash``."""
+
+    def list_organization_invitations(
+        self,
+        *,
+        actor_user_id: UUID,
+        organization_id: UUID,
+        now: datetime | None = None,
+    ) -> list[OrganizationInvitationItem]:
+        """List active pending invitations for an organization (owner/admin only)."""
+
+    def revoke_organization_invitation(
+        self,
+        *,
+        actor_user_id: UUID,
+        organization_id: UUID,
+        invitation_id: UUID,
+        now: datetime | None = None,
+    ) -> OrganizationInvitationItem:
+        """Revoke an active pending invitation belonging to ``organization_id``."""
+
+    def accept_organization_invitation(
+        self,
+        *,
+        token_hash: str,
+        user_id: UUID,
+        user_email: str,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Atomically and idempotently accept an invitation without creating a new org."""
+
+    def list_organization_members(
+        self,
+        *,
+        actor_user_id: UUID,
+        organization_id: UUID,
+        include_email: bool = False,
+    ) -> tuple[str | None, list[OrganizationMemberItem]]:
+        """List organization members (exposing email only when ``include_email`` is True)."""
+
+    def update_org_member_role(
+        self,
+        *,
+        actor_user_id: UUID,
+        organization_id: UUID,
+        target_user_id: UUID,
+        new_role: str,
+    ) -> dict[str, Any]:
+        """Update a non-owner member role between ``member`` and ``admin`` (owner only)."""
+
+    def remove_org_member(
+        self,
+        *,
+        actor_user_id: UUID,
+        organization_id: UUID,
+        target_user_id: UUID,
+    ) -> dict[str, Any]:
+        """Remove a non-owner member enforcing actor hierarchy and last-owner protection."""
+
+    def create_personal_workspace(
+        self,
+        *,
+        user_id: UUID,
+        user_email: str,
+        workspace_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a personal workspace ONLY if ``user_id`` has zero existing memberships."""

@@ -38,6 +38,7 @@ from backend.app.schemas.feedback import (
 )
 from backend.app.schemas.incidents import IncidentCreateRequest, IncidentListItem, IncidentResponse
 from backend.app.schemas.memories import MemoryReferenceItem, MetricsResponse, SeverityBreakdown
+from backend.app.schemas.organizations import OrganizationInvitationItem, OrganizationMemberItem
 
 
 class SupabaseIncidentRepository:
@@ -1604,3 +1605,500 @@ class SupabaseIncidentRepository:
         except Exception as exc:
             log_audit_event("database.error", operation="get_metrics", error_type=type(exc).__name__, error=str(exc))
             raise AppError(503, "DATABASE_ERROR", "Failed to compute organization metrics.") from None
+
+    @staticmethod
+    def _invitation_from_row(row: dict[str, Any]) -> OrganizationInvitationItem:
+        return OrganizationInvitationItem(
+            invitation_id=UUID(str(row["id"])),
+            organization_id=UUID(str(row["organization_id"])),
+            email=str(row["email"]),
+            role=row["role"],
+            status=row["status"],
+            invited_by=UUID(str(row["invited_by"])) if row.get("invited_by") else None,
+            accepted_by=UUID(str(row["accepted_by"])) if row.get("accepted_by") else None,
+            accepted_at=row.get("accepted_at"),
+            revoked_by=UUID(str(row["revoked_by"])) if row.get("revoked_by") else None,
+            revoked_at=row.get("revoked_at"),
+            expires_at=row["expires_at"],
+            created_at=row["created_at"],
+        )
+
+    @staticmethod
+    def _raise_missing_org_invites_migration() -> None:
+        raise AppError(
+            503,
+            "DATABASE_MIGRATION_REQUIRED",
+            (
+                "Organization invitations and team management require database migration "
+                "0006_organization_invitations.sql."
+            ),
+        ) from None
+
+    def create_organization_invitation(
+        self,
+        *,
+        actor_user_id: UUID,
+        organization_id: UUID,
+        email: str,
+        role: str,
+        token_hash: str,
+        ttl_seconds: int = 259200,
+        now: datetime | None = None,
+    ) -> OrganizationInvitationItem:
+        del now  # PostgreSQL server clock now() is authoritative in the RPC.
+        try:
+            res = (
+                self._get_client()
+                .rpc(
+                    "create_organization_invitation_atomic",
+                    {
+                        "p_actor_user_id": str(actor_user_id),
+                        "p_organization_id": str(organization_id),
+                        "p_email": email.strip().lower(),
+                        "p_role": role.strip().lower(),
+                        "p_token_hash": token_hash,
+                        "p_ttl_seconds": int(ttl_seconds),
+                    },
+                )
+                .execute()
+            )
+            data = res.data
+            if isinstance(data, list):
+                data = data[0] if data else None
+            if not isinstance(data, dict) or "id" not in data:
+                raise AppError(503, "DATABASE_ERROR", "Invitation creation returned an invalid payload.")
+            return self._invitation_from_row(data)
+        except AppError:
+            raise
+        except Exception as exc:
+            err_code, err_msg = self._extract_pg_error_info(exc)
+            lowered = err_msg.lower()
+            if err_code == "PGRST202" or "could not find the function" in lowered:
+                self._raise_missing_org_invites_migration()
+            if "already_member:" in lowered:
+                raise AppError(409, "ALREADY_MEMBER", "A user with this email already belongs to this organization.") from None
+            if "duplicate_invitation:" in lowered:
+                raise AppError(409, "DUPLICATE_INVITATION", "An active pending invitation already exists for this email.") from None
+            if "forbidden:" in lowered:
+                raise AppError(403, "FORBIDDEN", "You do not have permission to invite this role.") from None
+            if "org_not_found:" in lowered:
+                raise AppError(404, "NOT_FOUND", "Organization not found.") from None
+            if "invalid_email:" in lowered or "invalid_role:" in lowered or "invalid_token_hash:" in lowered:
+                raise AppError(422, "VALIDATION_ERROR", "Invitation request parameters are invalid.") from None
+            log_audit_event(
+                "database.error",
+                operation="create_organization_invitation",
+                error_type=type(exc).__name__,
+                error_code=err_code or None,
+                error_message=err_msg,
+            )
+            raise AppError(503, "DATABASE_ERROR", "Failed to create organization invitation.") from None
+
+    def list_organization_invitations(
+        self,
+        *,
+        actor_user_id: UUID,
+        organization_id: UUID,
+        now: datetime | None = None,
+    ) -> list[OrganizationInvitationItem]:
+        role = self.get_org_member_role(actor_user_id, organization_id)
+        if role not in (OrgRole.OWNER.value, OrgRole.ADMIN.value):
+            raise AppError(403, "FORBIDDEN", "Only organization owners and admins may view invitations.")
+        current_time = now or utc_now()
+        try:
+            res = (
+                self._get_client()
+                .table("organization_invitations")
+                .select(
+                    "id, organization_id, email, role, status, invited_by, accepted_by, "
+                    "accepted_at, revoked_by, revoked_at, expires_at, created_at"
+                )
+                .eq("organization_id", str(organization_id))
+                .eq("status", "pending")
+                .gt("expires_at", current_time.isoformat())
+                .order("created_at", desc=True)
+                .execute()
+            )
+            return [self._invitation_from_row(row) for row in (res.data or [])]
+        except AppError:
+            raise
+        except Exception as exc:
+            err_code, err_msg = self._extract_pg_error_info(exc)
+            lowered = err_msg.lower()
+            if err_code in ("42P01", "PGRST205") or "relation \"public.organization_invitations\" does not exist" in lowered:
+                self._raise_missing_org_invites_migration()
+            log_audit_event(
+                "database.error",
+                operation="list_organization_invitations",
+                error_type=type(exc).__name__,
+                error_code=err_code or None,
+                error_message=err_msg,
+            )
+            raise AppError(503, "DATABASE_ERROR", "Failed to list organization invitations.") from None
+
+    def revoke_organization_invitation(
+        self,
+        *,
+        actor_user_id: UUID,
+        organization_id: UUID,
+        invitation_id: UUID,
+        now: datetime | None = None,
+    ) -> OrganizationInvitationItem:
+        del now  # PostgreSQL server clock now() is authoritative in the RPC.
+        try:
+            res = (
+                self._get_client()
+                .rpc(
+                    "revoke_organization_invitation_atomic",
+                    {
+                        "p_actor_user_id": str(actor_user_id),
+                        "p_organization_id": str(organization_id),
+                        "p_invitation_id": str(invitation_id),
+                    },
+                )
+                .execute()
+            )
+            data = res.data
+            if isinstance(data, list):
+                data = data[0] if data else None
+            if not isinstance(data, dict) or "id" not in data:
+                raise AppError(503, "DATABASE_ERROR", "Invitation revocation returned an invalid payload.")
+            return self._invitation_from_row(data)
+        except AppError:
+            raise
+        except Exception as exc:
+            err_code, err_msg = self._extract_pg_error_info(exc)
+            lowered = err_msg.lower()
+            if err_code == "PGRST202" or "could not find the function" in lowered:
+                self._raise_missing_org_invites_migration()
+            if "invitation_not_found:" in lowered or "org_not_found:" in lowered:
+                raise AppError(404, "INVITATION_NOT_FOUND", "Invitation was not found in this organization.") from None
+            if "forbidden:" in lowered:
+                raise AppError(403, "FORBIDDEN", "You do not have permission to revoke this invitation.") from None
+            if "invitation_expired:" in lowered:
+                raise AppError(410, "INVITATION_EXPIRED", "This invitation has already expired.") from None
+            if "invitation_not_pending:" in lowered:
+                raise AppError(409, "INVITATION_NOT_PENDING", "Invitation is no longer pending.") from None
+            log_audit_event(
+                "database.error",
+                operation="revoke_organization_invitation",
+                error_type=type(exc).__name__,
+                error_code=err_code or None,
+                error_message=err_msg,
+            )
+            raise AppError(503, "DATABASE_ERROR", "Failed to revoke organization invitation.") from None
+
+    def accept_organization_invitation(
+        self,
+        *,
+        token_hash: str,
+        user_id: UUID,
+        user_email: str,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        del now  # PostgreSQL server clock now() is authoritative in the RPC.
+        try:
+            res = (
+                self._get_client()
+                .rpc(
+                    "accept_organization_invitation_atomic",
+                    {
+                        "p_token_hash": token_hash,
+                        "p_user_id": str(user_id),
+                        "p_user_email": user_email.strip().lower(),
+                    },
+                )
+                .execute()
+            )
+            data = res.data
+            if isinstance(data, list):
+                data = data[0] if data else None
+            if not isinstance(data, dict) or "organization_id" not in data or "invitation_id" not in data:
+                raise AppError(503, "DATABASE_ERROR", "Invitation acceptance returned an invalid payload.")
+            return {
+                "invitation_id": UUID(str(data["invitation_id"])),
+                "organization_id": UUID(str(data["organization_id"])),
+                "organization_name": data.get("organization_name"),
+                "role": str(data.get("role", OrgRole.MEMBER.value)),
+                "status": "accepted",
+                "replayed": bool(data.get("replayed", False)),
+                "already_member": bool(data.get("already_member", False)),
+            }
+        except AppError:
+            raise
+        except Exception as exc:
+            err_code, err_msg = self._extract_pg_error_info(exc)
+            lowered = err_msg.lower()
+            if err_code == "PGRST202" or "could not find the function" in lowered:
+                self._raise_missing_org_invites_migration()
+            if "invitation_email_mismatch:" in lowered:
+                raise AppError(403, "INVITATION_EMAIL_MISMATCH", "This invitation does not match the signed-in email address.") from None
+            if "invitation_revoked:" in lowered:
+                raise AppError(403, "INVITATION_REVOKED", "This invitation has been revoked.") from None
+            if "invitation_expired:" in lowered:
+                raise AppError(410, "INVITATION_EXPIRED", "This invitation has expired.") from None
+            if "invitation_already_used:" in lowered:
+                raise AppError(409, "INVITATION_ALREADY_USED", "Invitation token has already been used.") from None
+            if "invitation_not_found:" in lowered or "org_not_found:" in lowered:
+                raise AppError(404, "INVITATION_NOT_FOUND", "Invitation was not found.") from None
+            if "email_required:" in lowered:
+                raise AppError(403, "EMAIL_REQUIRED", "A verified email address is required to accept an invitation.") from None
+            log_audit_event(
+                "database.error",
+                operation="accept_organization_invitation",
+                error_type=type(exc).__name__,
+                error_code=err_code or None,
+                error_message=err_msg,
+            )
+            raise AppError(503, "DATABASE_ERROR", "Failed to accept organization invitation.") from None
+
+    def list_organization_members(
+        self,
+        *,
+        actor_user_id: UUID,
+        organization_id: UUID,
+        include_email: bool = False,
+    ) -> tuple[str | None, list[OrganizationMemberItem]]:
+        self._require_org_member(actor_user_id, organization_id)
+        client = self._get_client()
+        org_str = str(organization_id)
+        org_name: str | None = None
+        try:
+            org_res = (
+                client.table("organizations")
+                .select("id, name")
+                .eq("id", org_str)
+                .limit(1)
+                .execute()
+            )
+            if org_res.data:
+                raw_name = org_res.data[0].get("name")
+                if isinstance(raw_name, str) and raw_name.strip():
+                    org_name = raw_name.strip()
+
+            try:
+                res = (
+                    client.table("organization_members")
+                    .select("user_id, role, created_at, profiles(email, full_name, avatar_url)")
+                    .eq("organization_id", org_str)
+                    .execute()
+                )
+                rows = list(res.data or [])
+            except Exception as embed_exc:
+                embed_text = str(embed_exc).lower()
+                if not any(m in embed_text for m in ("pgrst200", "42703", "relationship", "profiles")):
+                    raise
+                fallback_res = (
+                    client.table("organization_members")
+                    .select("user_id, role, created_at")
+                    .eq("organization_id", org_str)
+                    .execute()
+                )
+                rows = list(fallback_res.data or [])
+
+            role_rank = {
+                OrgRole.OWNER.value: 3,
+                OrgRole.ADMIN.value: 2,
+                OrgRole.MEMBER.value: 1,
+            }
+            items: list[OrganizationMemberItem] = []
+            for row in rows:
+                prof = row.get("profiles")
+                if isinstance(prof, list):
+                    prof = prof[0] if prof else None
+                prof_dict = prof if isinstance(prof, dict) else {}
+                raw_role = str(row.get("role", OrgRole.MEMBER.value))
+                try:
+                    validated_role = OrgRole(raw_role).value
+                except ValueError:
+                    continue
+                items.append(
+                    OrganizationMemberItem(
+                        user_id=UUID(str(row["user_id"])),
+                        full_name=prof_dict.get("full_name"),
+                        email=prof_dict.get("email") if include_email else None,
+                        avatar_url=prof_dict.get("avatar_url"),
+                        role=validated_role,
+                        joined_at=row["created_at"],
+                    )
+                )
+            items.sort(key=lambda item: (-role_rank.get(str(item.role), 0), str(item.user_id)))
+            return org_name, items
+        except AppError:
+            raise
+        except Exception as exc:
+            err_code, err_msg = self._extract_pg_error_info(exc)
+            log_audit_event(
+                "database.error",
+                operation="list_organization_members",
+                error_type=type(exc).__name__,
+                error_code=err_code or None,
+                error_message=err_msg,
+            )
+            raise AppError(503, "DATABASE_ERROR", "Failed to load organization members.") from None
+
+    def update_org_member_role(
+        self,
+        *,
+        actor_user_id: UUID,
+        organization_id: UUID,
+        target_user_id: UUID,
+        new_role: str,
+    ) -> dict[str, Any]:
+        try:
+            res = (
+                self._get_client()
+                .rpc(
+                    "update_org_member_role_atomic",
+                    {
+                        "p_actor_user_id": str(actor_user_id),
+                        "p_organization_id": str(organization_id),
+                        "p_target_user_id": str(target_user_id),
+                        "p_new_role": new_role.strip().lower(),
+                    },
+                )
+                .execute()
+            )
+            data = res.data
+            if isinstance(data, list):
+                data = data[0] if data else None
+            if not isinstance(data, dict) or "user_id" not in data:
+                raise AppError(503, "DATABASE_ERROR", "Role update returned an invalid payload.")
+            return {
+                "organization_id": UUID(str(data["organization_id"])),
+                "user_id": UUID(str(data["user_id"])),
+                "role": str(data["role"]),
+                "joined_at": str(data.get("created_at", "")),
+            }
+        except AppError:
+            raise
+        except Exception as exc:
+            err_code, err_msg = self._extract_pg_error_info(exc)
+            lowered = err_msg.lower()
+            if err_code == "PGRST202" or "could not find the function" in lowered:
+                self._raise_missing_org_invites_migration()
+            if "last_owner_protected:" in lowered:
+                raise AppError(409, "LAST_OWNER_PROTECTED", "The organization owner cannot be demoted.") from None
+            if "forbidden:" in lowered:
+                raise AppError(403, "FORBIDDEN", "Only the organization owner may update member roles.") from None
+            if "member_not_found:" in lowered or "org_not_found:" in lowered:
+                raise AppError(404, "MEMBER_NOT_FOUND", "Target user is not a member of this organization.") from None
+            if "invalid_role:" in lowered or "invalid_target:" in lowered:
+                raise AppError(422, "VALIDATION_ERROR", "Invalid role or target user.") from None
+            log_audit_event(
+                "database.error",
+                operation="update_org_member_role",
+                error_type=type(exc).__name__,
+                error_code=err_code or None,
+                error_message=err_msg,
+            )
+            raise AppError(503, "DATABASE_ERROR", "Failed to update organization member role.") from None
+
+    def remove_org_member(
+        self,
+        *,
+        actor_user_id: UUID,
+        organization_id: UUID,
+        target_user_id: UUID,
+    ) -> dict[str, Any]:
+        try:
+            res = (
+                self._get_client()
+                .rpc(
+                    "remove_org_member_atomic",
+                    {
+                        "p_actor_user_id": str(actor_user_id),
+                        "p_organization_id": str(organization_id),
+                        "p_target_user_id": str(target_user_id),
+                    },
+                )
+                .execute()
+            )
+            data = res.data
+            if isinstance(data, list):
+                data = data[0] if data else None
+            if not isinstance(data, dict) or "user_id" not in data:
+                raise AppError(503, "DATABASE_ERROR", "Member removal returned an invalid payload.")
+            return {
+                "organization_id": UUID(str(data["organization_id"])),
+                "user_id": UUID(str(data["user_id"])),
+                "removed_role": str(data.get("removed_role", OrgRole.MEMBER.value)),
+                "removed": bool(data.get("removed", True)),
+            }
+        except AppError:
+            raise
+        except Exception as exc:
+            err_code, err_msg = self._extract_pg_error_info(exc)
+            lowered = err_msg.lower()
+            if err_code == "PGRST202" or "could not find the function" in lowered:
+                self._raise_missing_org_invites_migration()
+            if "last_owner_protected:" in lowered:
+                raise AppError(409, "LAST_OWNER_PROTECTED", "The organization owner cannot be removed.") from None
+            if "forbidden:" in lowered:
+                raise AppError(403, "FORBIDDEN", "You do not have permission to remove this member.") from None
+            if "member_not_found:" in lowered or "org_not_found:" in lowered:
+                raise AppError(404, "MEMBER_NOT_FOUND", "Target user is not a member of this organization.") from None
+            log_audit_event(
+                "database.error",
+                operation="remove_org_member",
+                error_type=type(exc).__name__,
+                error_code=err_code or None,
+                error_message=err_msg,
+            )
+            raise AppError(503, "DATABASE_ERROR", "Failed to remove organization member.") from None
+
+    def create_personal_workspace(
+        self,
+        *,
+        user_id: UUID,
+        user_email: str,
+        workspace_name: str | None = None,
+    ) -> dict[str, Any]:
+        try:
+            res = (
+                self._get_client()
+                .rpc(
+                    "provision_personal_workspace_atomic",
+                    {
+                        "p_user_id": str(user_id),
+                        "p_user_email": user_email.strip().lower(),
+                        "p_workspace_name": workspace_name.strip() if workspace_name else None,
+                    },
+                )
+                .execute()
+            )
+            data = res.data
+            if isinstance(data, list):
+                data = data[0] if data else None
+            if not isinstance(data, dict) or "organization_id" not in data:
+                raise AppError(503, "DATABASE_ERROR", "Personal workspace provisioning returned an invalid payload.")
+            return {
+                "organization_id": UUID(str(data["organization_id"])),
+                "name": data.get("name"),
+                "role": str(data.get("role", OrgRole.OWNER.value)),
+                "is_demo": bool(data.get("is_demo", False)),
+                "hindsight_bank_id": str(data["hindsight_bank_id"]),
+            }
+        except AppError:
+            raise
+        except Exception as exc:
+            err_code, err_msg = self._extract_pg_error_info(exc)
+            lowered = err_msg.lower()
+            if err_code == "PGRST202" or "could not find the function" in lowered:
+                self._raise_missing_org_invites_migration()
+            if "already_has_organization:" in lowered:
+                raise AppError(
+                    409,
+                    "ALREADY_HAS_ORGANIZATION",
+                    "Your account already belongs to an organization.",
+                ) from None
+            if "email_required:" in lowered:
+                raise AppError(403, "EMAIL_REQUIRED", "A verified email address is required.") from None
+            log_audit_event(
+                "database.error",
+                operation="create_personal_workspace",
+                error_type=type(exc).__name__,
+                error_code=err_code or None,
+                error_message=err_msg,
+            )
+            raise AppError(503, "DATABASE_ERROR", "Failed to create personal workspace.") from None

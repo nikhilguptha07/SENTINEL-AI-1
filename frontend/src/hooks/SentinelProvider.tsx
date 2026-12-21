@@ -7,6 +7,12 @@ import {
   pruneAndMergeIncidentCache,
   resolveDashboardOriginAndBanner,
 } from "@/hooks/sentinelCacheUtils";
+import {
+  hasOrgFetchMismatch,
+  readPreferredOrgIdForUser,
+  resolveSelectedMembership,
+  writePreferredOrgIdForUser,
+} from "@/hooks/orgContextUtils";
 import { type AppPage, SentinelContext } from "@/hooks/useSentinelStore";
 import {
   type AuthUserProfile,
@@ -38,6 +44,8 @@ import type {
   AdapterMode,
   AnalyzeIncidentRequest,
   CreateIncidentRequest,
+  CreateInvitationRequest,
+  CreateInvitationResponse,
   DataSourceOrigin,
   DemoCompareResponse,
   HealthResponse,
@@ -46,14 +54,22 @@ import type {
   IncidentMemoriesResponse,
   IncidentRealtimeEvent,
   IncidentSummaryItem,
+  InviteableRole,
   MemoryReferenceItem,
   MessageProcessRequest,
   MessageProcessResponse,
   OperationalMetricsResponse,
   OrgContextStatus,
+  OrganizationInvitationItem,
+  OrganizationInvitationsResponse,
+  OrganizationMembersResponse,
+  OrganizationMembershipItem,
+  AcceptInvitationResponse,
   RealtimeConnectionState,
+  RemoveMemberResponse,
   SubmitFeedbackRequest,
   SubmitFeedbackResponse,
+  UpdateMemberRoleResponse,
 } from "@/types/api";
 
 function isSameAuthProfile(a: AuthUserProfile | null, b: AuthUserProfile | null): boolean {
@@ -90,6 +106,7 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
   // explicitly initiated dev demo session from tab sessionStorage, or starts unauthenticated (`null`).
   const [user, setUser] = useState<AuthUserProfile | null>(() => readStoredDemoSession());
   const [userRole, setUserRole] = useState<string | null>(null);
+  const [organizations, setOrganizations] = useState<OrganizationMembershipItem[]>([]);
   const [orgContextStatus, setOrgContextStatus] = useState<OrgContextStatus>(() => {
     const demo = readStoredDemoSession();
     return demo?.organizationId ? "resolved" : "idle";
@@ -152,6 +169,8 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
   const mountedRef = useRef<boolean>(true);
   const incidentsRef = useRef<IncidentSummaryItem[]>(incidents);
   incidentsRef.current = incidents;
+  const organizationsRef = useRef<OrganizationMembershipItem[]>(organizations);
+  organizationsRef.current = organizations;
   const incidentDetailsRef = useRef<Record<string, IncidentDetailResponse>>(incidentDetails);
   incidentDetailsRef.current = incidentDetails;
   const wsManagerRef = useRef<IncidentWebSocketManager | null>(null);
@@ -184,6 +203,7 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
     setLastComparison(null);
     setSelectedIncidentId("");
     setUserRole(null);
+    setOrganizations([]);
     setOrgContextStatus("idle");
     setOrgContextMessage(null);
     setHindsightBankId(null);
@@ -198,11 +218,27 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
     setLoadingData(false);
   }, []);
 
+  const clearTenantCaches = useCallback(() => {
+    memoryRefreshInFlightRef.current.clear();
+    wsManagerRef.current?.disconnect();
+    wsManagerRef.current = null;
+    setIncidents([]);
+    setIncidentDetails({});
+    setMemoriesByIncident({});
+    setMemoryBankIdByIncident({});
+    setLiveMemoryByIncident({});
+    setMetrics(null);
+    setLastComparison(null);
+    setSelectedIncidentId("");
+  }, []);
+
   const handleSessionExpired = useCallback(
     (message = "Your operator session expired or was revoked. Please sign in again.") => {
       authOperationIdRef.current += 1;
       clearStoredDemoSession();
       const previousAuthSource = userRef.current?.authSource;
+      const previousUserId = userRef.current?.id;
+      writePreferredOrgIdForUser(previousUserId, null);
       userRef.current = null;
       resetSessionData();
       setSessionExpired(true);
@@ -348,17 +384,18 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
     };
   }, [applySupabaseSession, resetSessionData]);
 
-  const refreshDashboard = useCallback(async () => {
+  const refreshDashboard = useCallback(async (targetOrgIdOverride?: string) => {
     if (!isAuthorizedSession(userRef.current, isDemoAuthAllowed())) {
       setLoadingData(false);
       return;
     }
-    if (refreshInFlightRef.current) {
+    if (!targetOrgIdOverride && refreshInFlightRef.current) {
       return refreshInFlightRef.current;
     }
 
     const epoch = sessionEpochRef.current;
-    const orgId = userRef.current?.organizationId?.trim() || undefined;
+    const orgId =
+      targetOrgIdOverride?.trim() || userRef.current?.organizationId?.trim() || undefined;
     setLoadingData(true);
     setActionError(null);
 
@@ -368,7 +405,7 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
           await Promise.allSettled([
             service.getHealth(),
             service.getAuthContext(),
-            service.listIncidents({ limit: 50 }),
+            service.listIncidents(orgId ? { organization_id: orgId, limit: 50 } : { limit: 50 }),
             service.getMetrics(orgId),
           ]);
         if (
@@ -403,25 +440,56 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
         if (contextSettled.status === "fulfilled") {
           const ctxRes = contextSettled.value;
           const ctx = ctxRes.data;
+          setOrganizations(ctx.organizations);
           if (ctx.membership_status === "resolved" && ctx.active_organization_id) {
-            setUserRole(ctx.role ?? null);
+            const activeUserId = userRef.current?.id;
+            const preferredOrgId = readPreferredOrgIdForUser(activeUserId);
+            const chosenMembership = resolveSelectedMembership(
+              ctx.organizations,
+              ctx.active_organization_id,
+              preferredOrgId,
+            );
+            const selectedOrgId = chosenMembership?.organization_id ?? ctx.active_organization_id;
+            const selectedOrgName =
+              chosenMembership?.name ?? ctx.active_organization_name ?? undefined;
+            const selectedRole = chosenMembership?.role ?? ctx.role ?? null;
+            const selectedBankId =
+              chosenMembership?.hindsight_bank_id ??
+              ctx.hindsight_bank_id ??
+              `sentinel-org-${selectedOrgId}`;
+
+            const fetchedWrongOrg = hasOrgFetchMismatch(orgId, selectedOrgId);
+            setUserRole(selectedRole);
             setOrgContextStatus("resolved");
             setOrgContextMessage(null);
-            setHindsightBankId(
-              ctx.hindsight_bank_id ?? `sentinel-org-${ctx.active_organization_id}`,
-            );
+            setHindsightBankId(selectedBankId);
             const activeProfile = userRef.current;
+            if (fetchedWrongOrg) {
+              // Parallel incidents/metrics targeted a stale org; discard them and let the
+              // org-scoped effect immediately reload strictly for `selectedOrgId`.
+              clearTenantCaches();
+              lastDashboardKeyRef.current = "";
+              if (activeProfile && activeProfile.authSource === "supabase") {
+                const patchedProfile: AuthUserProfile = {
+                  ...activeProfile,
+                  organizationId: selectedOrgId,
+                  organizationName: selectedOrgName ?? activeProfile.organizationName,
+                };
+                userRef.current = patchedProfile;
+                setUser(patchedProfile);
+              }
+              return;
+            }
             if (
               activeProfile &&
               activeProfile.authSource === "supabase" &&
-              (activeProfile.organizationId !== ctx.active_organization_id ||
-                (ctx.active_organization_name &&
-                  activeProfile.organizationName !== ctx.active_organization_name))
+              (activeProfile.organizationId !== selectedOrgId ||
+                (selectedOrgName && activeProfile.organizationName !== selectedOrgName))
             ) {
               const patchedProfile: AuthUserProfile = {
                 ...activeProfile,
-                organizationId: ctx.active_organization_id,
-                organizationName: ctx.active_organization_name ?? activeProfile.organizationName,
+                organizationId: selectedOrgId,
+                organizationName: selectedOrgName ?? activeProfile.organizationName,
               };
               lastDashboardKeyRef.current = `${patchedProfile.id}:${patchedProfile.authSource}:${patchedProfile.organizationId}`;
               userRef.current = patchedProfile;
@@ -429,6 +497,7 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
             }
           } else {
             missingMembershipConfirmed = true;
+            setOrganizations([]);
             setUserRole(null);
             setOrgContextStatus("missing_membership");
             setOrgContextMessage(
@@ -621,7 +690,7 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
 
     refreshInFlightRef.current = run;
     return run;
-  }, [handleProtectedError, handleSessionExpired, service]);
+  }, [clearTenantCaches, handleProtectedError, handleSessionExpired, service]);
 
   const sessionAuthorized = shouldTriggerProtectedFetch({
     authLoading,
@@ -1212,6 +1281,7 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
       fullName: string,
       organizationName?: string,
       joinDemoOrg?: boolean,
+      inviteToken?: string,
     ): Promise<boolean> => {
       setAuthError(null);
       setSessionExpired(false);
@@ -1224,6 +1294,7 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
         fullName,
         organizationName,
         joinDemoOrg,
+        inviteToken,
       });
       const { data, error } = await client.auth.signUp({
         email,
@@ -1269,6 +1340,7 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
   const signOut = useCallback(async () => {
     authOperationIdRef.current += 1;
     clearStoredDemoSession();
+    writePreferredOrgIdForUser(userRef.current?.id, null);
     const client = getSupabaseClient();
     if (client) {
       try {
@@ -1285,6 +1357,246 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
     setActivePage("auth");
   }, [resetSessionData, setActivePage]);
 
+  const switchOrganization = useCallback(
+    (organizationId: string) => {
+      const target = organizationsRef.current.find((o) => o.organization_id === organizationId);
+      const activeProfile = userRef.current;
+      if (!target || !activeProfile || activeProfile.organizationId === target.organization_id) {
+        return;
+      }
+      // Preference hint scoped to user.id — backend independently enforces membership on every request.
+      writePreferredOrgIdForUser(activeProfile.id, target.organization_id);
+      sessionEpochRef.current += 1;
+      lastDashboardKeyRef.current = "";
+      refreshInFlightRef.current = null;
+      clearTenantCaches();
+      setActionError(null);
+      setUserRole(target.role);
+      setOrgContextStatus("resolved");
+      setOrgContextMessage(null);
+      setHindsightBankId(target.hindsight_bank_id);
+      const updatedProfile: AuthUserProfile = {
+        ...activeProfile,
+        organizationId: target.organization_id,
+        organizationName: target.name ?? activeProfile.organizationName,
+      };
+      userRef.current = updatedProfile;
+      setUser(updatedProfile);
+    },
+    [clearTenantCaches],
+  );
+
+  const listOrganizationMembers = useCallback(
+    async (organizationId?: string): Promise<OrganizationMembersResponse | null> => {
+      const targetOrgId = organizationId?.trim() || userRef.current?.organizationId?.trim();
+      if (!targetOrgId) return null;
+      const epoch = sessionEpochRef.current;
+      try {
+        const res = await service.listOrganizationMembers(targetOrgId);
+        if (epoch !== sessionEpochRef.current) return null;
+        return res.data;
+      } catch (err) {
+        handleProtectedError(err, "Failed to load organization members.", epoch);
+        return null;
+      }
+    },
+    [handleProtectedError, service],
+  );
+
+  const listInvitations = useCallback(
+    async (organizationId?: string): Promise<OrganizationInvitationsResponse | null> => {
+      const targetOrgId = organizationId?.trim() || userRef.current?.organizationId?.trim();
+      if (!targetOrgId) return null;
+      const epoch = sessionEpochRef.current;
+      try {
+        const res = await service.listInvitations(targetOrgId);
+        if (epoch !== sessionEpochRef.current) return null;
+        return res.data;
+      } catch (err) {
+        handleProtectedError(err, "Failed to load pending invitations.", epoch);
+        return null;
+      }
+    },
+    [handleProtectedError, service],
+  );
+
+  const createInvitation = useCallback(
+    async (
+      payload: CreateInvitationRequest,
+      organizationId?: string,
+    ): Promise<CreateInvitationResponse | null> => {
+      const targetOrgId = organizationId?.trim() || userRef.current?.organizationId?.trim();
+      if (!targetOrgId) {
+        setActionError("No active organization selected.");
+        return null;
+      }
+      const epoch = sessionEpochRef.current;
+      setActionLoading(true);
+      setActionError(null);
+      try {
+        const res = await service.createInvitation(targetOrgId, payload);
+        if (epoch !== sessionEpochRef.current) return null;
+        return res.data;
+      } catch (err) {
+        handleProtectedError(err, "Failed to create invitation.", epoch);
+        return null;
+      } finally {
+        if (epoch === sessionEpochRef.current) setActionLoading(false);
+      }
+    },
+    [handleProtectedError, service],
+  );
+
+  const revokeInvitation = useCallback(
+    async (
+      invitationId: string,
+      organizationId?: string,
+    ): Promise<OrganizationInvitationItem | null> => {
+      const targetOrgId = organizationId?.trim() || userRef.current?.organizationId?.trim();
+      if (!targetOrgId) return null;
+      const epoch = sessionEpochRef.current;
+      setActionLoading(true);
+      setActionError(null);
+      try {
+        const res = await service.revokeInvitation(targetOrgId, invitationId);
+        if (epoch !== sessionEpochRef.current) return null;
+        return res.data;
+      } catch (err) {
+        handleProtectedError(err, "Failed to revoke invitation.", epoch);
+        return null;
+      } finally {
+        if (epoch === sessionEpochRef.current) setActionLoading(false);
+      }
+    },
+    [handleProtectedError, service],
+  );
+
+  const acceptInvitation = useCallback(
+    async (token: string): Promise<AcceptInvitationResponse | null> => {
+      const epoch = sessionEpochRef.current;
+      setActionLoading(true);
+      setActionError(null);
+      try {
+        const res = await service.acceptInvitation(token);
+        if (epoch !== sessionEpochRef.current) return null;
+        const activeProfile = userRef.current;
+        writePreferredOrgIdForUser(activeProfile?.id, res.data.organization_id);
+        clearTenantCaches();
+        lastDashboardKeyRef.current = "";
+        refreshInFlightRef.current = null;
+        if (activeProfile) {
+          const updatedProfile: AuthUserProfile = {
+            ...activeProfile,
+            organizationId: res.data.organization_id,
+            organizationName: res.data.organization_name ?? activeProfile.organizationName,
+          };
+          userRef.current = updatedProfile;
+          setUser(updatedProfile);
+        }
+        setUserRole(res.data.role);
+        setOrgContextStatus("resolved");
+        setOrgContextMessage(null);
+        setHindsightBankId(res.data.hindsight_bank_id);
+        await refreshDashboard(res.data.organization_id);
+        return res.data;
+      } catch (err) {
+        handleProtectedError(err, "Failed to accept invitation.", epoch);
+        return null;
+      } finally {
+        if (epoch === sessionEpochRef.current) setActionLoading(false);
+      }
+    },
+    [clearTenantCaches, handleProtectedError, refreshDashboard, service],
+  );
+
+  const updateMemberRole = useCallback(
+    async (
+      memberUserId: string,
+      role: InviteableRole,
+      organizationId?: string,
+    ): Promise<UpdateMemberRoleResponse | null> => {
+      const targetOrgId = organizationId?.trim() || userRef.current?.organizationId?.trim();
+      if (!targetOrgId) return null;
+      const epoch = sessionEpochRef.current;
+      setActionLoading(true);
+      setActionError(null);
+      try {
+        const res = await service.updateMemberRole(targetOrgId, memberUserId, { role });
+        if (epoch !== sessionEpochRef.current) return null;
+        return res.data;
+      } catch (err) {
+        handleProtectedError(err, "Failed to update member role.", epoch);
+        return null;
+      } finally {
+        if (epoch === sessionEpochRef.current) setActionLoading(false);
+      }
+    },
+    [handleProtectedError, service],
+  );
+
+  const removeMember = useCallback(
+    async (
+      memberUserId: string,
+      organizationId?: string,
+    ): Promise<RemoveMemberResponse | null> => {
+      const targetOrgId = organizationId?.trim() || userRef.current?.organizationId?.trim();
+      if (!targetOrgId) return null;
+      const epoch = sessionEpochRef.current;
+      setActionLoading(true);
+      setActionError(null);
+      try {
+        const res = await service.removeMember(targetOrgId, memberUserId);
+        if (epoch !== sessionEpochRef.current) return null;
+        return res.data;
+      } catch (err) {
+        handleProtectedError(err, "Failed to remove member.", epoch);
+        return null;
+      } finally {
+        if (epoch === sessionEpochRef.current) setActionLoading(false);
+      }
+    },
+    [handleProtectedError, service],
+  );
+
+  const createPersonalWorkspace = useCallback(
+    async (name?: string): Promise<OrganizationMembershipItem | null> => {
+      const epoch = sessionEpochRef.current;
+      setActionLoading(true);
+      setActionError(null);
+      try {
+        const res = await service.createPersonalWorkspace(name);
+        if (epoch !== sessionEpochRef.current) return null;
+        const activeProfile = userRef.current;
+        writePreferredOrgIdForUser(activeProfile?.id, res.data.organization_id);
+        clearTenantCaches();
+        lastDashboardKeyRef.current = "";
+        refreshInFlightRef.current = null;
+        if (activeProfile) {
+          const updatedProfile: AuthUserProfile = {
+            ...activeProfile,
+            organizationId: res.data.organization_id,
+            organizationName: res.data.name ?? activeProfile.organizationName,
+          };
+          userRef.current = updatedProfile;
+          setUser(updatedProfile);
+        }
+        setOrganizations([res.data]);
+        setUserRole(res.data.role);
+        setOrgContextStatus("resolved");
+        setOrgContextMessage(null);
+        setHindsightBankId(res.data.hindsight_bank_id);
+        await refreshDashboard(res.data.organization_id);
+        return res.data;
+      } catch (err) {
+        handleProtectedError(err, "Failed to create personal workspace.", epoch);
+        return null;
+      } finally {
+        if (epoch === sessionEpochRef.current) setActionLoading(false);
+      }
+    },
+    [clearTenantCaches, handleProtectedError, refreshDashboard, service],
+  );
+
   const resetMockDemo = useCallback(async () => {
     if (!isAuthorizedSession(userRef.current, isDemoAuthAllowed())) return;
     service.mockClient.reset();
@@ -1299,6 +1611,8 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
         setActivePage,
         user,
         userRole,
+        organizations,
+        switchOrganization,
         orgContextStatus,
         orgContextMessage,
         hindsightBankId,
@@ -1339,6 +1653,14 @@ export function SentinelProvider({ children }: { children: ReactNode }) {
         processUserMessage,
         runComparison,
         submitFeedback,
+        listOrganizationMembers,
+        listInvitations,
+        createInvitation,
+        revokeInvitation,
+        acceptInvitation,
+        updateMemberRole,
+        removeMember,
+        createPersonalWorkspace,
         resetMockDemo,
       }}
     >

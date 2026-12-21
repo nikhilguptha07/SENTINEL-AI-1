@@ -1,9 +1,12 @@
 import type { CreateIncidentOptions, ListIncidentsParams, SentinelApiClient } from "@/services/apiClient";
 import { SentinelApiError } from "@/services/apiClient";
 import type {
+  AcceptInvitationResponse,
   AnalyzeIncidentRequest,
   AuthContextResponse,
   CreateIncidentRequest,
+  CreateInvitationRequest,
+  CreateInvitationResponse,
   DemoCompareRequest,
   DemoCompareResponse,
   EvidenceReference,
@@ -19,10 +22,18 @@ import type {
   MessageProcessRequest,
   MessageProcessResponse,
   OperationalMetricsResponse,
+  OrganizationInvitationItem,
+  OrganizationInvitationsResponse,
+  OrganizationMemberItem,
+  OrganizationMembershipItem,
+  OrganizationMembersResponse,
   RecalledMemory,
+  RemoveMemberResponse,
   Severity,
   SubmitFeedbackRequest,
   SubmitFeedbackResponse,
+  UpdateMemberRoleRequest,
+  UpdateMemberRoleResponse,
 } from "@/types/api";
 
 const DEMO_ORG_ID = "550e8400-e29b-41d4-a716-446655440000";
@@ -70,6 +81,8 @@ export class MockSentinelApiClient implements SentinelApiClient {
   private memoryReferencesByIncident: Map<string, MemoryReferenceItem[]> = new Map();
   private readonly idempotencyKeys = new Map<string, { fingerprint: string; incident: Incident }>();
   private retainedMemories: RetainedMemoryEntry[] = [];
+  private teamMembers: OrganizationMemberItem[] = [];
+  private invitations: OrganizationInvitationItem[] = [];
   private sequence = 100;
 
   constructor() {
@@ -82,12 +95,24 @@ export class MockSentinelApiClient implements SentinelApiClient {
     this.feedbackByIncident.clear();
     this.memoryReferencesByIncident.clear();
     this.retainedMemories = [];
+    this.teamMembers = [];
+    this.invitations = [];
     this.idempotencyKeys.clear();
     this.sequence = 100;
     this.seedDemoState();
   }
 
   private seedDemoState(): void {
+    this.teamMembers = [
+      {
+        user_id: DEMO_USER_ID,
+        full_name: "Demo Owner",
+        email: "owner.demo@sentinel-ai.local",
+        avatar_url: null,
+        role: "owner",
+        joined_at: "2026-12-01T00:00:00Z",
+      },
+    ];
     const incidentA: Incident = {
       incident_id: INCIDENT_A_ID,
       organization_id: DEMO_ORG_ID,
@@ -972,5 +997,135 @@ export class MockSentinelApiClient implements SentinelApiClient {
       total_feedback_count: allFeedback.length,
       generated_at: new Date().toISOString(),
     };
+  }
+
+  async listOrganizationMembers(organizationId: string): Promise<OrganizationMembersResponse> {
+    return {
+      organization_id: organizationId,
+      organization_name: "SENTINEL Ops Demo Org",
+      hindsight_bank_id: `sentinel-org-${organizationId}`,
+      items: [...this.teamMembers],
+      total: this.teamMembers.length,
+    };
+  }
+
+  async createInvitation(
+    organizationId: string,
+    payload: CreateInvitationRequest,
+  ): Promise<CreateInvitationResponse> {
+    const email = payload.email.trim().toLowerCase();
+    if (this.invitations.some((i) => i.organization_id === organizationId && i.email === email && i.status === "pending")) {
+      throw new SentinelApiError(
+        "An active pending invitation already exists for this email.",
+        409,
+        "DUPLICATE_INVITATION",
+      );
+    }
+    this.sequence += 1;
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + (payload.expires_in_hours ?? 72) * 3600_000);
+    const invitation: OrganizationInvitationItem = {
+      invitation_id: makeUuidLike("99990000", this.sequence),
+      organization_id: organizationId,
+      email,
+      role: payload.role,
+      status: "pending",
+      invited_by: DEMO_USER_ID,
+      accepted_by: null,
+      accepted_at: null,
+      revoked_by: null,
+      revoked_at: null,
+      expires_at: expiresAt.toISOString(),
+      created_at: now.toISOString(),
+    };
+    this.invitations.unshift(invitation);
+    const mockToken = `mock-demo-invite-token-${this.sequence}`;
+    return {
+      invitation,
+      invite_token: mockToken,
+      invite_path: `/invite/${mockToken}`,
+      email_delivery_configured: false,
+      notice: "[MOCK ADAPTER] Local demo invitation only — connect live backend for persistent invites.",
+    };
+  }
+
+  async listInvitations(organizationId: string): Promise<OrganizationInvitationsResponse> {
+    const items = this.invitations.filter(
+      (i) => i.organization_id === organizationId && i.status === "pending",
+    );
+    return { organization_id: organizationId, items, total: items.length };
+  }
+
+  async revokeInvitation(
+    organizationId: string,
+    invitationId: string,
+  ): Promise<OrganizationInvitationItem> {
+    const found = this.invitations.find(
+      (i) => i.organization_id === organizationId && i.invitation_id === invitationId,
+    );
+    if (!found) {
+      throw new SentinelApiError("Invitation was not found.", 404, "INVITATION_NOT_FOUND");
+    }
+    found.status = "revoked";
+    found.revoked_by = DEMO_USER_ID;
+    found.revoked_at = new Date().toISOString();
+    return { ...found };
+  }
+
+  async acceptInvitation(): Promise<AcceptInvitationResponse> {
+    throw new SentinelApiError(
+      "Invitation acceptance requires the live backend API and authenticated Supabase session.",
+      501,
+      "LIVE_BACKEND_REQUIRED",
+    );
+  }
+
+  async updateMemberRole(
+    organizationId: string,
+    memberUserId: string,
+    payload: UpdateMemberRoleRequest,
+  ): Promise<UpdateMemberRoleResponse> {
+    const member = this.teamMembers.find((m) => m.user_id === memberUserId);
+    if (!member) {
+      throw new SentinelApiError("Member not found.", 404, "MEMBER_NOT_FOUND");
+    }
+    if (member.role === "owner") {
+      throw new SentinelApiError("The organization owner cannot be demoted.", 409, "LAST_OWNER_PROTECTED");
+    }
+    member.role = payload.role;
+    return {
+      organization_id: organizationId,
+      user_id: memberUserId,
+      role: payload.role,
+      joined_at: member.joined_at,
+    };
+  }
+
+  async removeMember(
+    organizationId: string,
+    memberUserId: string,
+  ): Promise<RemoveMemberResponse> {
+    const idx = this.teamMembers.findIndex((m) => m.user_id === memberUserId);
+    if (idx === -1) {
+      throw new SentinelApiError("Member not found.", 404, "MEMBER_NOT_FOUND");
+    }
+    if (this.teamMembers[idx].role === "owner") {
+      throw new SentinelApiError("The organization owner cannot be removed.", 409, "LAST_OWNER_PROTECTED");
+    }
+    const [removed] = this.teamMembers.splice(idx, 1);
+    return {
+      organization_id: organizationId,
+      user_id: memberUserId,
+      removed_role: removed.role,
+      removed: true,
+    };
+  }
+
+  async createPersonalWorkspace(): Promise<OrganizationMembershipItem> {
+    throw new SentinelApiError(
+      "Creating a personal workspace requires the live backend API and authenticated Supabase session.",
+      501,
+      "LIVE_BACKEND_REQUIRED",
+    );
   }
 }

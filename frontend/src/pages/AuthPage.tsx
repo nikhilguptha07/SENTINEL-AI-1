@@ -62,11 +62,25 @@ export function AuthPage() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const redirectTarget = sanitizeRedirectPath(searchParams.get("redirect"), "/dashboard");
+  const initialInviteToken = searchParams.get("invite")?.trim() || undefined;
+  const [inviteTokenParam] = useState<string | undefined>(initialInviteToken);
+  const initialMode = searchParams.get("mode") === "signup" ? "signup" : "signin";
   const { user, signInWithEmail, signUpWithEmail, continueInDemoMode, signOut, authError, sessionExpired } =
     useSentinelStore();
 
+  // Remove plaintext invite token from URL query string immediately after capturing it in memory.
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.history?.replaceState) return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.has("invite")) {
+      params.delete("invite");
+      const query = params.toString();
+      window.history.replaceState({}, "", `${window.location.pathname}${query ? `?${query}` : ""}`);
+    }
+  }, []);
+
   const isExpiredRedirect = searchParams.get("reason") === "session_expired" || sessionExpired;
-  const [mode, setMode] = useState<"signin" | "signup">("signin");
+  const [mode, setMode] = useState<"signin" | "signup">(initialMode);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [fullName, setFullName] = useState("");
@@ -124,7 +138,9 @@ export function AuthPage() {
               email.trim(),
               password,
               fullName.trim() || "Operator",
-              organizationName.trim() || undefined,
+              inviteTokenParam ? undefined : organizationName.trim() || undefined,
+              undefined,
+              inviteTokenParam,
             );
       window.clearTimeout(timer);
 
@@ -349,20 +365,27 @@ export function AuthPage() {
                         placeholder="Elena Vance"
                       />
                     </div>
-                    <div className="space-y-1.5">
-                      <label
-                        htmlFor="auth-organization"
-                        className="text-xs font-medium text-secondary"
-                      >
-                        Organization name (optional)
-                      </label>
-                      <Input
-                        id="auth-organization"
-                        value={organizationName}
-                        onChange={(e) => setOrganizationName(e.target.value)}
-                        placeholder="Leave blank for personal workspace"
-                      />
-                    </div>
+                    {inviteTokenParam ? (
+                      <Alert variant="info" title="Joining Invited Organization">
+                        Creating your account with the invited email will join the existing
+                        organization without creating a separate workspace.
+                      </Alert>
+                    ) : (
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="auth-organization"
+                          className="text-xs font-medium text-secondary"
+                        >
+                          Organization name (optional)
+                        </label>
+                        <Input
+                          id="auth-organization"
+                          value={organizationName}
+                          onChange={(e) => setOrganizationName(e.target.value)}
+                          placeholder="Leave blank for personal workspace"
+                        />
+                      </div>
+                    )}
                   </>
                 ) : null}
 

@@ -1,9 +1,12 @@
 import type { AxiosInstance } from "axios";
 import { assertJsonObject, createSentinelHttpClient, SentinelApiError } from "@/services/httpClient";
 import type {
+  AcceptInvitationResponse,
   AnalyzeIncidentRequest,
   AuthContextResponse,
   CreateIncidentRequest,
+  CreateInvitationRequest,
+  CreateInvitationResponse,
   DemoCompareRequest,
   DemoCompareResponse,
   HealthResponse,
@@ -16,9 +19,16 @@ import type {
   MessageProcessRequest,
   MessageProcessResponse,
   OperationalMetricsResponse,
+  OrganizationInvitationItem,
+  OrganizationInvitationsResponse,
+  OrganizationMembershipItem,
+  OrganizationMembersResponse,
+  RemoveMemberResponse,
   Severity,
   SubmitFeedbackRequest,
   SubmitFeedbackResponse,
+  UpdateMemberRoleRequest,
+  UpdateMemberRoleResponse,
 } from "@/types/api";
 
 export { SentinelApiError };
@@ -60,6 +70,24 @@ export interface SentinelApiClient {
   getIncidentMemories(incidentId: string, refresh?: boolean): Promise<IncidentMemoriesResponse>;
   compareDemo(payload: DemoCompareRequest): Promise<DemoCompareResponse>;
   getMetrics(organizationId?: string): Promise<OperationalMetricsResponse>;
+  listOrganizationMembers(organizationId: string): Promise<OrganizationMembersResponse>;
+  createInvitation(
+    organizationId: string,
+    payload: CreateInvitationRequest,
+  ): Promise<CreateInvitationResponse>;
+  listInvitations(organizationId: string): Promise<OrganizationInvitationsResponse>;
+  revokeInvitation(
+    organizationId: string,
+    invitationId: string,
+  ): Promise<OrganizationInvitationItem>;
+  acceptInvitation(token: string): Promise<AcceptInvitationResponse>;
+  updateMemberRole(
+    organizationId: string,
+    memberUserId: string,
+    payload: UpdateMemberRoleRequest,
+  ): Promise<UpdateMemberRoleResponse>;
+  removeMember(organizationId: string, memberUserId: string): Promise<RemoveMemberResponse>;
+  createPersonalWorkspace(name?: string): Promise<OrganizationMembershipItem>;
 }
 
 function assertContract(condition: boolean, endpoint: string): void {
@@ -221,6 +249,128 @@ export class HttpSentinelApiClient implements SentinelApiClient {
     assertContract(
       typeof obj.total_incidents === "number" && Boolean(obj.severity_breakdown),
       "GET /api/v1/metrics",
+    );
+    return data;
+  }
+
+  async listOrganizationMembers(organizationId: string): Promise<OrganizationMembersResponse> {
+    const { data } = await this.http.get<OrganizationMembersResponse>(
+      `/api/v1/organizations/${encodeURIComponent(organizationId)}/members`,
+    );
+    const obj = assertJsonObject(data, "/api/v1/organizations/{id}/members");
+    assertContract(
+      typeof obj.organization_id === "string" && Array.isArray(obj.items),
+      "GET /api/v1/organizations/{id}/members",
+    );
+    return data;
+  }
+
+  async createInvitation(
+    organizationId: string,
+    payload: CreateInvitationRequest,
+  ): Promise<CreateInvitationResponse> {
+    const { data } = await this.http.post<CreateInvitationResponse>(
+      `/api/v1/organizations/${encodeURIComponent(organizationId)}/invitations`,
+      payload,
+    );
+    const obj = assertJsonObject(data, "/api/v1/organizations/{id}/invitations");
+    assertContract(
+      Boolean(obj.invitation) &&
+        typeof obj.invite_token === "string" &&
+        typeof obj.invite_path === "string",
+      "POST /api/v1/organizations/{id}/invitations",
+    );
+    return data;
+  }
+
+  async listInvitations(organizationId: string): Promise<OrganizationInvitationsResponse> {
+    const { data } = await this.http.get<OrganizationInvitationsResponse>(
+      `/api/v1/organizations/${encodeURIComponent(organizationId)}/invitations`,
+    );
+    const obj = assertJsonObject(data, "/api/v1/organizations/{id}/invitations");
+    assertContract(
+      typeof obj.organization_id === "string" && Array.isArray(obj.items),
+      "GET /api/v1/organizations/{id}/invitations",
+    );
+    return data;
+  }
+
+  async revokeInvitation(
+    organizationId: string,
+    invitationId: string,
+  ): Promise<OrganizationInvitationItem> {
+    const { data } = await this.http.delete<OrganizationInvitationItem>(
+      `/api/v1/organizations/${encodeURIComponent(organizationId)}/invitations/${encodeURIComponent(invitationId)}`,
+    );
+    const obj = assertJsonObject(data, "DELETE /api/v1/organizations/{id}/invitations/{inviteId}");
+    assertContract(
+      typeof obj.invitation_id === "string" && obj.status === "revoked",
+      "DELETE /api/v1/organizations/{id}/invitations/{inviteId}",
+    );
+    return data;
+  }
+
+  async acceptInvitation(token: string): Promise<AcceptInvitationResponse> {
+    const { data } = await this.http.post<AcceptInvitationResponse>(
+      "/api/v1/invitations/accept",
+      { token },
+    );
+    const obj = assertJsonObject(data, "POST /api/v1/invitations/accept");
+    assertContract(
+      typeof obj.invitation_id === "string" &&
+        typeof obj.organization_id === "string" &&
+        obj.status === "accepted",
+      "POST /api/v1/invitations/accept",
+    );
+    return data;
+  }
+
+  async updateMemberRole(
+    organizationId: string,
+    memberUserId: string,
+    payload: UpdateMemberRoleRequest,
+  ): Promise<UpdateMemberRoleResponse> {
+    const { data } = await this.http.patch<UpdateMemberRoleResponse>(
+      `/api/v1/organizations/${encodeURIComponent(organizationId)}/members/${encodeURIComponent(memberUserId)}/role`,
+      payload,
+    );
+    const obj = assertJsonObject(data, "PATCH /api/v1/organizations/{id}/members/{uid}/role");
+    assertContract(
+      typeof obj.organization_id === "string" &&
+        typeof obj.user_id === "string" &&
+        (obj.role === "admin" || obj.role === "member"),
+      "PATCH /api/v1/organizations/{id}/members/{uid}/role",
+    );
+    return data;
+  }
+
+  async removeMember(
+    organizationId: string,
+    memberUserId: string,
+  ): Promise<RemoveMemberResponse> {
+    const { data } = await this.http.delete<RemoveMemberResponse>(
+      `/api/v1/organizations/${encodeURIComponent(organizationId)}/members/${encodeURIComponent(memberUserId)}`,
+    );
+    const obj = assertJsonObject(data, "DELETE /api/v1/organizations/{id}/members/{uid}");
+    assertContract(
+      typeof obj.organization_id === "string" &&
+        typeof obj.user_id === "string" &&
+        obj.removed === true,
+      "DELETE /api/v1/organizations/{id}/members/{uid}",
+    );
+    return data;
+  }
+
+  async createPersonalWorkspace(name?: string): Promise<OrganizationMembershipItem> {
+    const body = name?.trim() ? { name: name.trim() } : {};
+    const { data } = await this.http.post<OrganizationMembershipItem>(
+      "/api/v1/organizations/personal",
+      body,
+    );
+    const obj = assertJsonObject(data, "POST /api/v1/organizations/personal");
+    assertContract(
+      typeof obj.organization_id === "string" && typeof obj.hindsight_bank_id === "string",
+      "POST /api/v1/organizations/personal",
     );
     return data;
   }

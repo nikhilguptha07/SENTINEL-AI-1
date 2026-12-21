@@ -22,6 +22,7 @@ import {
   Settings,
   ShieldCheck,
   UserCheck,
+  Users,
   X,
 } from "lucide-react";
 import { BrandMarkStatic } from "@/components/shared/BrandMarkStatic";
@@ -52,6 +53,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: "assets", label: "Asset Management", group: "Defense & Lab", icon: Server },
   { id: "reports", label: "Reports & Analytics", group: "Defense & Lab", icon: FileBarChart2 },
   { id: "simulations", label: "Simulation Lab", group: "Defense & Lab", icon: FlaskConical },
+  { id: "team", label: "Team & Access", group: "System", icon: Users },
   { id: "auth", label: "Secure Gateway", group: "System", icon: UserCheck },
   { id: "settings", label: "Settings", group: "System", icon: Settings },
 ];

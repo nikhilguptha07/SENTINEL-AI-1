@@ -361,3 +361,87 @@ export interface IncidentRealtimeEvent {
   timestamp: string;
   payload: IncidentRealtimePayload;
 }
+
+export type InviteableRole = "admin" | "member";
+export type InvitationStatus = "pending" | "accepted" | "revoked" | "expired";
+
+export interface OrganizationInvitationItem {
+  invitation_id: string;
+  organization_id: string;
+  email: string;
+  role: InviteableRole;
+  status: InvitationStatus;
+  invited_by: string | null;
+  accepted_by: string | null;
+  accepted_at: string | null;
+  revoked_by: string | null;
+  revoked_at: string | null;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface CreateInvitationRequest {
+  email: string;
+  role: InviteableRole;
+  expires_in_hours?: number;
+}
+
+export interface CreateInvitationResponse {
+  invitation: OrganizationInvitationItem;
+  invite_token: string;
+  invite_path: string;
+  email_delivery_configured: boolean;
+  notice: string;
+}
+
+export interface OrganizationInvitationsResponse {
+  organization_id: string;
+  items: OrganizationInvitationItem[];
+  total: number;
+}
+
+export interface AcceptInvitationResponse {
+  invitation_id: string;
+  organization_id: string;
+  organization_name: string | null;
+  role: OrgRole;
+  status: "accepted";
+  replayed: boolean;
+  already_member: boolean;
+  hindsight_bank_id: string;
+}
+
+export interface OrganizationMemberItem {
+  user_id: string;
+  full_name: string | null;
+  email: string | null;
+  avatar_url: string | null;
+  role: OrgRole;
+  joined_at: string;
+}
+
+export interface OrganizationMembersResponse {
+  organization_id: string;
+  organization_name: string | null;
+  hindsight_bank_id: string;
+  items: OrganizationMemberItem[];
+  total: number;
+}
+
+export interface UpdateMemberRoleRequest {
+  role: InviteableRole;
+}
+
+export interface UpdateMemberRoleResponse {
+  organization_id: string;
+  user_id: string;
+  role: InviteableRole;
+  joined_at: string;
+}
+
+export interface RemoveMemberResponse {
+  organization_id: string;
+  user_id: string;
+  removed_role: OrgRole;
+  removed: boolean;
+}

@@ -21,6 +21,8 @@ function createMockContext(overrides: Partial<SentinelContextValue> = {}): Senti
       accessToken: "fake-token",
     },
     userRole: null,
+    organizations: [],
+    switchOrganization: () => {},
     orgContextStatus: "missing_membership",
     orgContextMessage:
       "Your account does not belong to any organization yet. Ask an administrator to add your user to organization_members.",
@@ -74,6 +76,14 @@ function createMockContext(overrides: Partial<SentinelContextValue> = {}): Senti
     processUserMessage: async () => null,
     runComparison: async () => null,
     submitFeedback: async () => null,
+    listOrganizationMembers: async () => null,
+    listInvitations: async () => null,
+    createInvitation: async () => null,
+    revokeInvitation: async () => null,
+    acceptInvitation: async () => null,
+    updateMemberRole: async () => null,
+    removeMember: async () => null,
+    createPersonalWorkspace: async () => null,
     resetMockDemo: async () => {},
     ...overrides,
   };

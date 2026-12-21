@@ -16,9 +16,20 @@ import type {
   MessageProcessResponse,
   OperationalMetricsResponse,
   OrgContextStatus,
+  OrganizationInvitationItem,
+  OrganizationInvitationsResponse,
+  OrganizationMemberItem,
+  OrganizationMembersResponse,
+  OrganizationMembershipItem,
+  AcceptInvitationResponse,
+  CreateInvitationRequest,
+  CreateInvitationResponse,
+  InviteableRole,
   RealtimeConnectionState,
+  RemoveMemberResponse,
   SubmitFeedbackRequest,
   SubmitFeedbackResponse,
+  UpdateMemberRoleResponse,
 } from "@/types/api";
 
 export type AppPage =
@@ -35,6 +46,7 @@ export type AppPage =
   | "assets"
   | "reports"
   | "simulations"
+  | "team"
   | "auth"
   | "settings";
 
@@ -43,6 +55,8 @@ export interface SentinelContextValue {
   setActivePage: (page: AppPage) => void;
   user: AuthUserProfile | null;
   userRole: string | null;
+  organizations: OrganizationMembershipItem[];
+  switchOrganization: (organizationId: string) => void;
   orgContextStatus: OrgContextStatus;
   orgContextMessage: string | null;
   hindsightBankId: string | null;
@@ -60,6 +74,7 @@ export interface SentinelContextValue {
     fullName: string,
     organizationName?: string,
     joinDemoOrg?: boolean,
+    inviteToken?: string,
   ) => Promise<boolean>;
   continueInDemoMode: (email?: string, roleLabel?: string) => boolean;
   signOut: () => Promise<void>;
@@ -81,7 +96,7 @@ export interface SentinelContextValue {
   actionLoading: boolean;
   actionError: string | null;
   clearActionError: () => void;
-  refreshDashboard: () => Promise<void>;
+  refreshDashboard: (targetOrgIdOverride?: string) => Promise<void>;
   loadIncidentDetail: (incidentId: string) => Promise<IncidentDetailResponse | null>;
   refreshIncidentMemories: (
     incidentId: string,
@@ -104,8 +119,35 @@ export interface SentinelContextValue {
     incidentId: string,
     payload: SubmitFeedbackRequest,
   ) => Promise<SubmitFeedbackResponse | null>;
+  listOrganizationMembers: (
+    organizationId?: string,
+  ) => Promise<OrganizationMembersResponse | null>;
+  listInvitations: (
+    organizationId?: string,
+  ) => Promise<OrganizationInvitationsResponse | null>;
+  createInvitation: (
+    payload: CreateInvitationRequest,
+    organizationId?: string,
+  ) => Promise<CreateInvitationResponse | null>;
+  revokeInvitation: (
+    invitationId: string,
+    organizationId?: string,
+  ) => Promise<OrganizationInvitationItem | null>;
+  acceptInvitation: (token: string) => Promise<AcceptInvitationResponse | null>;
+  updateMemberRole: (
+    memberUserId: string,
+    role: InviteableRole,
+    organizationId?: string,
+  ) => Promise<UpdateMemberRoleResponse | null>;
+  removeMember: (
+    memberUserId: string,
+    organizationId?: string,
+  ) => Promise<RemoveMemberResponse | null>;
+  createPersonalWorkspace: (name?: string) => Promise<OrganizationMembershipItem | null>;
   resetMockDemo: () => Promise<void>;
 }
+
+export type { OrganizationMemberItem };
 
 export const SentinelContext = createContext<SentinelContextValue | null>(null);
 

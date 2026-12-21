@@ -7,10 +7,13 @@ import {
 } from "@/services/apiClient";
 import { MockSentinelApiClient } from "@/services/mockApiAdapter";
 import type {
+  AcceptInvitationResponse,
   AdapterMode,
   AnalyzeIncidentRequest,
   AuthContextResponse,
   CreateIncidentRequest,
+  CreateInvitationRequest,
+  CreateInvitationResponse,
   DataSourceOrigin,
   DemoCompareRequest,
   DemoCompareResponse,
@@ -23,8 +26,15 @@ import type {
   MessageProcessRequest,
   MessageProcessResponse,
   OperationalMetricsResponse,
+  OrganizationInvitationItem,
+  OrganizationInvitationsResponse,
+  OrganizationMembershipItem,
+  OrganizationMembersResponse,
+  RemoveMemberResponse,
   SubmitFeedbackRequest,
   SubmitFeedbackResponse,
+  UpdateMemberRoleRequest,
+  UpdateMemberRoleResponse,
 } from "@/types/api";
 
 export interface ServiceCallResult<T> {
@@ -197,5 +207,60 @@ export class SentinelService {
 
   getMetrics(organizationId?: string): Promise<ServiceCallResult<OperationalMetricsResponse>> {
     return this.execute((c) => c.getMetrics(organizationId));
+  }
+
+  listOrganizationMembers(
+    organizationId: string,
+  ): Promise<ServiceCallResult<OrganizationMembersResponse>> {
+    return this.execute((c) => c.listOrganizationMembers(organizationId));
+  }
+
+  createInvitation(
+    organizationId: string,
+    payload: CreateInvitationRequest,
+  ): Promise<ServiceCallResult<CreateInvitationResponse>> {
+    return this.execute((c) => c.createInvitation(organizationId, payload), { isMutation: true });
+  }
+
+  listInvitations(
+    organizationId: string,
+  ): Promise<ServiceCallResult<OrganizationInvitationsResponse>> {
+    return this.execute((c) => c.listInvitations(organizationId));
+  }
+
+  revokeInvitation(
+    organizationId: string,
+    invitationId: string,
+  ): Promise<ServiceCallResult<OrganizationInvitationItem>> {
+    return this.execute((c) => c.revokeInvitation(organizationId, invitationId), {
+      isMutation: true,
+    });
+  }
+
+  acceptInvitation(token: string): Promise<ServiceCallResult<AcceptInvitationResponse>> {
+    return this.execute((c) => c.acceptInvitation(token), { isMutation: true });
+  }
+
+  updateMemberRole(
+    organizationId: string,
+    memberUserId: string,
+    payload: UpdateMemberRoleRequest,
+  ): Promise<ServiceCallResult<UpdateMemberRoleResponse>> {
+    return this.execute((c) => c.updateMemberRole(organizationId, memberUserId, payload), {
+      isMutation: true,
+    });
+  }
+
+  removeMember(
+    organizationId: string,
+    memberUserId: string,
+  ): Promise<ServiceCallResult<RemoveMemberResponse>> {
+    return this.execute((c) => c.removeMember(organizationId, memberUserId), { isMutation: true });
+  }
+
+  createPersonalWorkspace(
+    name?: string,
+  ): Promise<ServiceCallResult<OrganizationMembershipItem>> {
+    return this.execute((c) => c.createPersonalWorkspace(name), { isMutation: true });
   }
 }
